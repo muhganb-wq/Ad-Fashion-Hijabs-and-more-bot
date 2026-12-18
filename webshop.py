@@ -117,10 +117,10 @@ STATUS_MESSAGES = {
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_EXEMPT = {"web.complete_profile", "web.logout", "web.icon_maskable", "web.push_key", "web.admin_lock_route"}
 PUBLIC_ENDPOINTS = {
-    "web.home", "web.login", "web.register_page", "web.manifest", "web.service_worker", "web.offline_page", "web.offline_js",
+    "web.home", "web.login", "web.register_page", "web.manifest", "web.service_worker", "web.offline_page", "web.offline_js", "web.poster_ping", "web.poster_sync",
     "web.google_auth", "web.transfer_export", "web.transfer_done", "web.transfer_ping", "web.transfer_receive", "web.pubimg", "web.pubvid", "web.pubpkg", "web.qr_png", "web.qr_card", "web.icon", "web.brand_logo", "web.brand_flyer", "web.health", "web.robots",
 }
-CSRF_EXEMPT = {"web.transfer_export", "web.transfer_done", "web.transfer_ping", "web.transfer_receive"}      # called by another host with a one-time key, not by a browser session
+CSRF_EXEMPT = {"web.poster_ping", "web.poster_sync", "web.transfer_export", "web.transfer_done", "web.transfer_ping", "web.transfer_receive"}      # called by another host with a one-time key, not by a browser session
 _login_attempts = {}
 
 ICONS = {
@@ -4476,7 +4476,10 @@ def auto_tick(flask_app, now=None, sync=None):
             set_setting("auto_beat", str(int(time.time())))               # "I am alive" signal shown on the Share page
             if standby_on():                                               # handed over to another host: do nothing automatic here
                 return ran
-            for kind, s in _due_slots(now):
+            if poster_mode() and not setting("pw_synced_at", ""):          # posting host that has not received the shop yet: nothing to post
+                return ran
+            delegated = pw_active()                                        # the posting host is doing the posting: Railway stays quiet
+            for kind, s in ([] if delegated else _due_slots(now)):
                 skey = _slot_key(kind, s)
                 if setting("auto_done_" + skey):
                     continue
@@ -4494,10 +4497,13 @@ def auto_tick(flask_app, now=None, sync=None):
                     threading.Thread(target=_run_slot, args=(flask_app, kind, skey), daemon=True, name="auto-" + skey).start()
             if now.minute % 30 == 7:                                       # tidy old bookkeeping
                 _auto_cleanup(now)
-            usage_tick(flask_app)                                          # estimate Railway usage, warn near the limit
-            backup_tick(flask_app)                                         # automatic backup to email / Telegram when due
-            insights_tick(flask_app)                                       # measure yesterday's posts (own thread, every 20 minutes)
-            snap_tick(flask_app, now)                                      # daily Snapchat reminder
+            if not poster_mode():
+                usage_tick(flask_app)                                      # estimate Railway usage, warn near the limit
+                backup_tick(flask_app)                                     # automatic backup to email / Telegram when due
+                poster_tick(flask_app)                                     # wake the posting host and take back what it posted
+            if not delegated:
+                insights_tick(flask_app)                                   # measure yesterday's posts (own thread, every 20 minutes)
+                snap_tick(flask_app, now)                                  # daily Snapchat reminder
         except Exception as e:
             try:
                 set_setting("auto_err", f"{datetime.now(LAGOS):%d %b %H:%M} tick: {e}"[:300])
@@ -4654,6 +4660,9 @@ def admin_share():
 {% for m in j['msgs'] %}<div class="mut">{{ m }}</div>{% endfor %}</div>{% endfor %}</div>
 {% if busy %}<script>setTimeout(function(){location.reload()},4000);</script>{% endif %}{% endif %}
 <script>(function(){var s0="{{ sig }}";setInterval(function(){fetch("{{ url_for('web.admin_share_pulse') }}",{credentials:"same-origin"}).then(function(r){return r.json()}).then(function(d){if(d.sig!==s0)location.reload()}).catch(function(){})},10000)})();</script>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>📡 Posting host</b>
+<p class="small mut" style="margin:6px 0">Let a second free host do all the posting so Railway only runs the shop.</p>
+<div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_poster') }}">📡 Open posting host</a></div></div>
 <div class="card" style="padding:14px;margin-bottom:12px"><b>👻 Snapchat</b>
 <p class="small mut" style="margin:6px 0">A picture of the day to send to your streak friends in one tap, with a daily reminder.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_snapchat') }}">👻 Open Snapchat</a></div></div>
@@ -7489,12 +7498,12 @@ def admin_backup_download():
                                                                 "Cache-Control": "no-store"})
 
 
-HOST_PREFIX = ("ru_", "tr_", "ho_", "rx_")
+HOST_PREFIX = ("ru_", "tr_", "ho_", "rx_", "pw_")
 HOST_EXACT = {"standby", "site_seen", "web_secret"}
 
 
 def _is_host_key(k):
-    return k.startswith(HOST_PREFIX) or k in HOST_EXACT
+    return k.startswith(HOST_PREFIX) or k in HOST_EXACT or (poster_mode() and bool(PW_STATE_RE.match(k)))
 
 
 def _host_settings():
@@ -7551,6 +7560,13 @@ def _restore_blob(blob):
             b.close()
             a.close()
         mine = _host_settings()
+        mine_rows = None
+        if poster_mode():
+            _c = sqlite3.connect(CFG["DB"])
+            try:
+                mine_rows = _pw_rows_dump(_c)
+            finally:
+                _c.close()
         src, dst = sqlite3.connect(tmp), sqlite3.connect(CFG["DB"], timeout=30)
         try:
             src.backup(dst)
@@ -7558,6 +7574,13 @@ def _restore_blob(blob):
             dst.close()
             src.close()
         _host_apply(mine)
+        if poster_mode():
+            _c = sqlite3.connect(CFG["DB"], timeout=30)
+            try:
+                _pw_rows_apply(_c, mine_rows)
+                _c.commit()
+            finally:
+                _c.close()
     finally:
         try:
             os.remove(tmp)
@@ -8223,7 +8246,7 @@ def snap_tick(flask_app, now=None):
         if now < due or (now - due).total_seconds() > SN_RETRY_HOURS * 3600:
             return
         set_setting("sn_sent", day)
-        pid = sn_today()
+        pid = (setting("sn_pid", "") if setting("sn_date", "") == day else "") if poster_mode() else sn_today()
         name = ""
         if pid:
             r = db().execute("SELECT name FROM products WHERE id=?", (pid,)).fetchone()
@@ -8470,3 +8493,305 @@ function start(){
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
 })();
 """
+
+
+# ================================================================== posting host: a second host does ALL the posting, Railway stays the shop
+# Railway (shop) wakes the posting host every 10 minutes, sends it the shop data when something changed, and takes back
+# what it posted. The posting host runs poster.py with the secret POSTER_KEY; it never serves customers.
+POSTER_KEY_ENV = os.environ.get("POSTER_KEY", "").strip()
+PW_ID_BASE = 1_000_000_000                       # rows made on the posting host have ids from here up, so they never clash with Railway's
+PW_STATE_RE = re.compile(r"^(auto_(done_|ts_|try|part_|deck|last|err)|sn_sent$|ins_|gen_pending)")
+PW_TABLES = ("share_jobs", "social_posts")
+PW_EVERY = 600                                   # seconds between wake-ups
+_PW_FAILS = [0, 0.0]
+
+
+def poster_mode():
+    return bool(POSTER_KEY_ENV)
+
+
+def _pw_key_ok(key):
+    now = time.time()
+    if not POSTER_KEY_ENV or not key or (_PW_FAILS[0] >= 5 and now - _PW_FAILS[1] < 900):
+        return False
+    if secrets.compare_digest(hashlib.sha256(key.encode()).hexdigest(), hashlib.sha256(POSTER_KEY_ENV.encode()).hexdigest()):
+        _PW_FAILS[0] = 0
+        return True
+    _PW_FAILS[0] = _PW_FAILS[0] + 1 if now - _PW_FAILS[1] < 900 else 1
+    _PW_FAILS[1] = now
+    return False
+
+
+def _pw_state_settings(con):
+    return {k: v for k, v in con.execute("SELECT key,value FROM settings").fetchall() if PW_STATE_RE.match(k)}
+
+
+def _pw_rows_dump(con):
+    out = {}
+    for t in PW_TABLES:
+        q = f"SELECT * FROM {t} WHERE id>={PW_ID_BASE}"
+        if t == "social_posts":
+            q += " OR created_at >= datetime('now','-3 days')"
+        q += " ORDER BY id DESC LIMIT 400"
+        cur = con.execute(q)
+        out[t] = {"cols": [c[0] for c in cur.description], "rows": [list(r) for r in cur.fetchall()]}
+    return out
+
+
+def _pw_fix_seq(con):
+    if not poster_mode():
+        return
+    for t in PW_TABLES:
+        v = max(con.execute(f"SELECT COALESCE(MAX(id),0) FROM {t}").fetchone()[0], PW_ID_BASE)
+        if con.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?", (v, t)).rowcount == 0:
+            con.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?,?)", (t, v))
+
+
+def _pw_rows_apply(con, payload):
+    for t, d in (payload or {}).items():
+        if t not in PW_TABLES or not isinstance(d, dict):
+            continue
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({t})")}
+        cols = [c for c in d.get("cols", []) if c in have]
+        if "id" not in cols:
+            continue
+        idx = [d["cols"].index(c) for c in cols]
+        sql = f"INSERT OR REPLACE INTO {t}({','.join(cols)}) VALUES({','.join('?' * len(cols))})"
+        for r in d.get("rows", []):
+            con.execute(sql, [r[i] for i in idx])
+    _pw_fix_seq(con)
+
+
+@bp.post("/poster/ping")
+def poster_ping():
+    """Railway wakes this host and takes back what it posted."""
+    if not _pw_key_ok(request.form.get("key", "")):
+        return Response("Not allowed.", status=403, mimetype="text/plain")
+    con = sqlite3.connect(CFG["DB"], timeout=30)
+    try:
+        info = {"ok": 1, "state": _pw_state_settings(con), "rows": _pw_rows_dump(con),
+                "products": con.execute("SELECT COUNT(*) FROM products").fetchone()[0],
+                "synced_at": (con.execute("SELECT value FROM settings WHERE key='pw_synced_at'").fetchone() or [""])[0]}
+    finally:
+        con.close()
+    return Response(json.dumps(info), mimetype="application/json", headers={"Cache-Control": "no-store"})
+
+
+@bp.post("/poster/sync")
+def poster_sync():
+    """Railway sends the shop data (products, pictures, settings, Facebook/Instagram login). What this host posted is kept."""
+    if not _pw_key_ok(request.form.get("key", "")):
+        return Response("Not allowed.", status=403, mimetype="text/plain")
+    f = request.files.get("file")
+    ok, msg = _restore_blob(f.read() if f else b"")
+    if not ok:
+        return Response(msg, status=400, mimetype="text/plain")
+    set_setting("pw_synced_at", str(int(time.time())))
+    return Response("ok", mimetype="text/plain")
+
+
+@bp.before_app_request
+def _poster_block():
+    """The posting host never serves the shop."""
+    if poster_mode() and request.endpoint not in ("web.poster_ping", "web.poster_sync", "web.health", "web.robots"):
+        return Response("AD FASHION posting host. Nothing to see here.", status=200, mimetype="text/plain")
+
+
+# ---- Railway side
+def pw_delegated():
+    return (not poster_mode()) and setting("pw_on", "0") == "1" and setting("pw_addr", "").startswith("https://") and bool(setting("pw_key", ""))
+
+
+def pw_healthy():
+    now = time.time()
+    return (now - (to_float(setting("pw_ok_at", "0")) or 0) < 25 * 60) and (now - (to_float(setting("pw_sync_at", "0")) or 0) < 8 * 3600)
+
+
+def pw_active():
+    """True when the posting host is doing the posting (Railway then stays quiet)."""
+    if not pw_delegated():
+        return False
+    return pw_healthy() if setting("pw_fallback", "1") == "1" else True
+
+
+def _pw_fingerprint():
+    """Changes whenever something the posting host needs changed (products, pictures, prices, settings, logins)."""
+    d = db()
+    cfg = [(k, v) for k, v in d.execute("SELECT key,value FROM settings ORDER BY key").fetchall()
+           if not PW_STATE_RE.match(k) and not _is_host_key(k) and k != "auto_beat"]
+    parts = [cfg]
+    for t in ("products", "product_photos", "color_options", "product_fabric_prices", "packages", "package_items", "custom_fabrics", "fabric_names"):
+        try:
+            parts.append([tuple(r) for r in d.execute(f"SELECT * FROM {t}").fetchall()])
+        except Exception:
+            parts.append([])
+    return _sig(*parts)
+
+
+def _pw_call(path, blob=None, timeout=100):
+    addr, key = setting("pw_addr", "").rstrip("/"), setting("pw_key", "")
+    if blob is None:
+        return urllib.request.urlopen(urllib.request.Request(addr + path, data=urllib.parse.urlencode({"key": key}).encode(), method="POST"), timeout=timeout).read()
+    return _post_multipart(addr + path, {"key": key}, "copy.db.gz", blob, timeout=timeout)
+
+
+def _pw_apply_state(info):
+    c = sqlite3.connect(CFG["DB"], timeout=30)
+    try:
+        for k, v in (info.get("state") or {}).items():
+            if PW_STATE_RE.match(k):
+                c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, str(v)))
+        _pw_rows_apply(c, info.get("rows"))
+        c.commit()
+    finally:
+        c.close()
+
+
+def pw_cycle(force=False):
+    """Wake the posting host, take back what it posted, send the shop data if it changed. Returns (ok, message)."""
+    try:
+        raw = None
+        for attempt in (1, 2):                                               # the first try may only wake it up
+            try:
+                raw = _pw_call("/poster/ping", timeout=100)
+                break
+            except urllib.error.HTTPError:
+                raise
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(5)
+        info = json.loads(raw)
+        _pw_apply_state(info)
+        set_setting("pw_ok_at", str(int(time.time())))
+        fp = _pw_fingerprint()
+        age = time.time() - (to_float(setting("pw_sync_at", "0")) or 0)
+        if force or not info.get("products") or fp != setting("pw_fp", "") or age > 6 * 3600:
+            gz = _backup_make()
+            try:
+                with open(gz, "rb") as fh:
+                    blob = fh.read()
+            finally:
+                try:
+                    os.remove(gz)
+                except OSError:
+                    pass
+            _pw_call("/poster/sync", blob=blob, timeout=180)
+            set_setting("pw_fp", fp)
+            set_setting("pw_sync_at", str(int(time.time())))
+            set_setting("pw_err", "")
+            return True, "The posting host is awake and now has your newest shop data."
+        set_setting("pw_err", "")
+        return True, "The posting host is awake and up to date."
+    except urllib.error.HTTPError as e:
+        msg = "The posting host refused: " + ("wrong key (POSTER_KEY)." if e.code == 403 else f"error {e.code}.")
+    except Exception as e:
+        msg = f"Could not reach the posting host: {str(e)[:120]}"
+    set_setting("pw_err", msg)
+    return False, msg
+
+
+def _pw_background(flask_app):
+    try:
+        with flask_app.app_context():
+            try:
+                ok, msg = pw_cycle()
+                if ok:
+                    if setting("pw_down", "0") == "1":
+                        set_setting("pw_down", "0")
+                        push_admins("✅ Posting host is back", "Posting continues on the posting host.", url="/admin/poster", tag="poster")
+                    set_setting("pw_fails", "0")
+                else:
+                    n = (to_int(setting("pw_fails", "0"), 0) or 0) + 1
+                    set_setting("pw_fails", str(n))
+                    if n >= 3 and setting("pw_down", "0") != "1":
+                        set_setting("pw_down", "1")
+                        fb = setting("pw_fallback", "1") == "1"
+                        push_admins("⚠️ Posting host not answering",
+                                    ("Railway is posting by itself until it answers. " if fb else "Posting is paused until it answers. ") + msg[:100], url="/admin/poster", tag="poster")
+                today = datetime.now(LAGOS).strftime("%Y-%m-%d")
+                if setting("sn_on", "0") == "1" and setting("sn_date", "") != today:
+                    sn_today()                                                # today's Snapchat picture is chosen here, so every host agrees
+            finally:
+                try:
+                    db().close()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def poster_tick(flask_app):
+    """Called by the clock on Railway: every 10 minutes wake the posting host."""
+    try:
+        if not pw_delegated():
+            return
+        last = to_float(setting("pw_try_at", "0")) or 0
+        if time.time() - last < PW_EVERY:
+            return
+        set_setting("pw_try_at", str(time.time()))
+        threading.Thread(target=_pw_background, args=(flask_app,), daemon=True, name="poster").start()
+    except Exception:
+        pass
+
+
+@bp.get("/admin/poster")
+@admin_required
+def admin_poster():
+    ago = lambda ts: (f"{int((time.time() - ts) / 60)} min ago" if ts else "never")
+    ok_at, sync_at = to_float(setting("pw_ok_at", "0")) or 0, to_float(setting("pw_sync_at", "0")) or 0
+    return admin_page("Posting host", """<p><a href="{{ url_for('web.admin_share') }}">‹ Back</a></p><h2>📡 Posting host</h2>
+<p class="mut small">A second host (Koyeb) does ALL the posting: Facebook, Instagram, Reels, Snapchat reminder and Best times. Railway stays the shop. Railway wakes the posting host every 10 minutes, sends it your newest shop data and takes back what it posted.</p>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>Status</b>
+<p class="small" style="margin:6px 0">{% if active %}✅ The posting host is doing the posting. Railway is not posting.{% elif on %}⚠️ Switched on, but {{ 'Railway is posting by itself because the posting host is not answering.' if fb else 'posting is paused because the posting host is not answering.' }}{% else %}Switched off: Railway does the posting.{% endif %}</p>
+<p class="small mut" style="margin:0">Last answer: {{ ok_ago }} · Last shop data sent: {{ sync_ago }}</p>
+{% if err %}<p class="small" style="color:#b3261e;margin:6px 0 0">{{ err }}</p>{% endif %}
+<form method="post" action="{{ url_for('web.admin_poster_now') }}" style="margin-top:10px"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button class="btn gold sm" name="a" value="wake">⚡ Wake and update now</button> <button class="btn alt sm" name="a" value="full">📦 Send everything again</button></form></div>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>Settings</b>
+<form method="post" action="{{ url_for('web.admin_poster_save') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<label class="l">Posting host address</label><input name="addr" value="{{ addr }}" placeholder="https://your-name.koyeb.app" autocapitalize="off">
+<label class="l">Posting key {% if has_key %}<span class="mut">(saved, leave empty to keep)</span>{% endif %}</label><input name="key" placeholder="the POSTER_KEY you set on Koyeb" autocapitalize="off">
+<label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if on }}> Let the posting host do the posting</label>
+<label class="l"><input type="checkbox" name="fb" value="1" {{ 'checked' if fb }}> If it stops answering, let Railway post by itself</label>
+<p class="mut small">The safety option keeps your posts going if Koyeb is down, but it uses Railway's memory while that lasts. Turn it off if you prefer to pause posting instead.</p>
+<p><button class="btn gold sm">Save</button></p></form></div>
+<div class="card" style="padding:14px"><b>How to set up Koyeb (once)</b>
+<ol class="small" style="margin:6px 0 0 18px;padding:0">
+<li>On Koyeb, create a free Web Service from your GitHub repository (the same one as Railway) and put <b>poster.py</b> in it.</li>
+<li>Run command: <b>python poster.py</b>. Port: <b>8000</b>.</li>
+<li>Environment variables: <b>BOT_TOKEN</b> (the same), <b>POSTER_KEY</b> (a long secret you invent), <b>SITE_URL</b> (your Railway address), <b>PORT</b>=8000.</li>
+<li>Deploy, copy the Koyeb address, paste it above with the same key, switch on, Save, then tap Wake and update now.</li></ol></div>""",
+                      active=pw_active(), on=setting("pw_on", "0") == "1", fb=setting("pw_fallback", "1") == "1", addr=setting("pw_addr", ""),
+                      has_key=bool(setting("pw_key", "")), err=setting("pw_err", ""), ok_ago=ago(ok_at), sync_ago=ago(sync_at))
+
+
+@bp.post("/admin/poster/save")
+@admin_required
+def admin_poster_save():
+    f = request.form
+    addr = f.get("addr", "").strip().rstrip("/")[:200]
+    if addr and not addr.startswith("https://"):
+        flash("The address must start with https://")
+        return redirect(url_for("web.admin_poster"))
+    set_setting("pw_addr", addr)
+    if f.get("key", "").strip():
+        set_setting("pw_key", f["key"].strip()[:200])
+    set_setting("pw_on", "1" if f.get("on") else "0")
+    set_setting("pw_fallback", "1" if f.get("fb") else "0")
+    set_setting("pw_fails", "0")
+    set_setting("pw_down", "0")
+    set_setting("pw_try_at", "0")
+    flash("Saved." + (" Tap Wake and update now to connect." if f.get("on") else ""))
+    return redirect(url_for("web.admin_poster"))
+
+
+@bp.post("/admin/poster/now")
+@admin_required
+def admin_poster_now():
+    if not setting("pw_addr", "") or not setting("pw_key", ""):
+        flash("Set the address and the key first.")
+        return redirect(url_for("web.admin_poster"))
+    ok, msg = pw_cycle(force=request.form.get("a") == "full")
+    flash(("✅ " if ok else "❌ ") + msg)
+    return redirect(url_for("web.admin_poster"))
