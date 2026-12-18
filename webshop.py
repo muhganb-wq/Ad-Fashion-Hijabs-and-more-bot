@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -116,7 +117,7 @@ STATUS_MESSAGES = {
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_EXEMPT = {"web.complete_profile", "web.logout", "web.icon_maskable", "web.push_key", "web.admin_lock_route"}
 PUBLIC_ENDPOINTS = {
-    "web.home", "web.login", "web.register_page", "web.manifest", "web.service_worker",
+    "web.home", "web.login", "web.register_page", "web.manifest", "web.service_worker", "web.offline_page", "web.offline_js",
     "web.google_auth", "web.transfer_export", "web.transfer_done", "web.transfer_ping", "web.transfer_receive", "web.pubimg", "web.pubvid", "web.pubpkg", "web.qr_png", "web.qr_card", "web.icon", "web.brand_logo", "web.brand_flyer", "web.health", "web.robots",
 }
 CSRF_EXEMPT = {"web.transfer_export", "web.transfer_done", "web.transfer_ping", "web.transfer_receive"}      # called by another host with a one-time key, not by a browser session
@@ -1210,7 +1211,7 @@ def _embedded_font_path(bold):
 BASE = """<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{{ title ~ ' · ' if title }}{{ app_name }}</title>
-<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#111111">
+<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#111111">{% if user %}<meta name="ad-user" content="{{ user['name'] }}">{% endif %}<meta name="ad-phone" content="{{ cfg.PHONE1 }}"><script src="/offline.js" defer></script>
 <link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="{{ app_name }}">
@@ -1385,7 +1386,7 @@ def page(title, body_tpl, tab="", **ctx):
                   fabric_name=FABRIC_NAME, fq=fmt_qty, unit_word=UNIT_WORD, is_back=is_back, share_more=share_more)
     body = render_template_string(PCARD + body_tpl, **common, **ctx)
     return render_template_string(BASE, title=title, body=body, tab=tab, cart_count=sum(cart().values()),
-                                  unread=unread_count(), **{k: common[k] for k in ("user", "icon", "app_name", "is_admin", "csrf")})
+                                  unread=unread_count(), **{k: common[k] for k in ("user", "icon", "app_name", "is_admin", "csrf", "cfg")})
 
 
 def safe_next(default):
@@ -1591,10 +1592,12 @@ def push_unsubscribe():
 
 @bp.get("/sw.js")
 def service_worker():
-    js = """
-const CACHE='ad-shop-v3';
+    js = r"""
+const PAGES='ad-pages-v1',IMGS='ad-img-v1',META='ad-meta-v1';
 self.addEventListener('install',e=>{self.skipWaiting();});
-self.addEventListener('activate',e=>{e.waitUntil(self.clients.claim());});
+self.addEventListener('activate',e=>{e.waitUntil((async()=>{
+  for(const k of await caches.keys()){if(![PAGES,IMGS,META].includes(k))await caches.delete(k);}
+  await self.clients.claim();})());});
 self.addEventListener('push',e=>{
   let d={};try{d=e.data.json();}catch(_){d={title:'AD FASHION SHOP',body:e.data?e.data.text():''};}
   e.waitUntil(self.registration.showNotification(d.title||'AD FASHION SHOP',{body:d.body||'',icon:'/icon-192.png',badge:'/icon-192.png',tag:d.tag||undefined,renotify:!!d.tag,data:{url:d.url||'/'}}));
@@ -1603,13 +1606,87 @@ self.addEventListener('notificationclick',e=>{
   e.notification.close();const u=(e.notification.data&&e.notification.data.url)||'/';
   e.waitUntil(clients.matchAll({type:'window',includeUncontrolled:true}).then(l=>{for(const c of l){if('focus' in c){c.navigate(u);return c.focus();}}return clients.openWindow(u);}));
 });
-self.addEventListener('fetch',e=>{
-  if(e.request.method!=='GET')return;
-  e.respondWith(fetch(e.request).then(r=>{
-    if(r.ok&&(e.request.url.includes('/img/')||e.request.url.includes('/brand/'))){const c=r.clone();caches.open(CACHE).then(k=>k.put(e.request,c));}
+function keyOf(url){let p=url.pathname,s='';const c=url.searchParams.get('c'),sub=url.searchParams.get('s');
+  if(p==='/shop'&&c){s='?c='+encodeURIComponent(c)+(sub?'&s='+encodeURIComponent(sub):'');}return p+s;}
+function cacheablePage(url){const p=url.pathname;if(p==='/shop')return !url.searchParams.get('q');
+  return p==='/'||p==='/new'||p==='/packages'||p==='/offline'||/^\/p\/[^\/]+$/.test(p)||/^\/package\/[^\/]+$/.test(p);}
+async function flagOffline(r){const t=await r.text();
+  return new Response(t.replace('<head>','<head><script>window.__OFFLINE=1;</script>'),{status:200,headers:{'Content-Type':'text/html; charset=utf-8'}});}
+async function storeIfCustomer(cache,key,r){
+  try{if(!(r.ok&&!r.redirected))return false;if(!(r.headers.get('content-type')||'').includes('text/html'))return false;
+    const t=await r.clone().text();if(key!=='/offline'&&t.indexOf('name="ad-user"')<0)return false;await cache.put(key,r.clone());return true;}catch(_){return false;}}
+async function pageNav(req){
+  const url=new URL(req.url),cache=await caches.open(PAGES),ok=cacheablePage(url),key=keyOf(url);
+  const have=ok?await cache.match(key):null;
+  try{
+    const net=fetch(req);
+    const r=have?await Promise.race([net,new Promise((_,j)=>setTimeout(j,6000))]):await net;
+    if(ok)storeIfCustomer(cache,key,r.clone());
     return r;
-  }).catch(()=>caches.match(e.request).then(m=>m||new Response('You are offline. Please reconnect to keep shopping.',{status:503,headers:{'Content-Type':'text/plain'}}))));
+  }catch(err){
+    if(have)return flagOffline(have);
+    const o=await cache.match('/offline');if(o)return flagOffline(o);
+    return new Response('You are offline. Please call us to order.',{status:503,headers:{'Content-Type':'text/plain'}});
+  }
+}
+async function cacheFirst(req){const c=await caches.open(IMGS);const m=await c.match(req);if(m)return m;
+  const r=await fetch(req);if(r.ok)c.put(req,r.clone());return r;}
+async function staleRevalidate(req){const c=await caches.open(IMGS);const m=await c.match(req);
+  const n=fetch(req).then(r=>{if(r.ok)c.put(req,r.clone());return r;}).catch(()=>null);
+  return m||(await n)||new Response('',{status:504});}
+async function netThenCache(req){const c=await caches.open(IMGS);
+  try{const r=await fetch(req);if(r.ok)c.put(req,r.clone());return r;}catch(_){const m=await c.match(req);return m||new Response('',{status:504});}}
+self.addEventListener('fetch',e=>{
+  const req=e.request;if(req.method!=='GET')return;
+  const url=new URL(req.url);if(url.origin!==location.origin)return;
+  const p=url.pathname,nav=req.mode==='navigate'||(req.headers.get('accept')||'').includes('text/html');
+  if(p.startsWith('/img/')||/^\/package\/[^\/]+\/cover\.jpg$/.test(p)){e.respondWith(cacheFirst(req));return;}
+  if(p.startsWith('/brand/')||p.startsWith('/icon')){e.respondWith(staleRevalidate(req));return;}
+  if(p==='/sw.js'||p==='/offline/manifest.json'||p.startsWith('/push')||p.startsWith('/transfer')||p.startsWith('/pub'))return;
+  if(nav){
+    if(p.startsWith('/admin')){e.respondWith(fetch(req).catch(async()=>{const c=await caches.open(PAGES);const o=await c.match('/offline');return o?flagOffline(o):new Response('You are offline.',{status:503});}));return;}
+    e.respondWith(pageNav(req));return;}
+  if(p==='/offline.js'||p==='/manifest.webmanifest'){e.respondWith(netThenCache(req));return;}
 });
+let syncing=false;
+async function say(msg){for(const c of await self.clients.matchAll({includeUncontrolled:true}))c.postMessage(msg);}
+async function usageOk(){try{const s=await navigator.storage.estimate();return !(s.quota&&s.usage>Math.min(s.quota*0.6,220*1024*1024));}catch(_){return true;}}
+async function syncAll(m){
+  if(syncing)return;syncing=true;let failed=0,full=false,login=false;
+  try{
+    const pc=await caches.open(PAGES),ic=await caches.open(IMGS),mc=await caches.open(META);
+    let hashes={};try{hashes=await (await mc.match('/__hashes')).json();}catch(_){}
+    const work=[];
+    for(const u of m.static||[]){if(!(await (u.startsWith('/offline')&&u!=='/offline.js'?pc:ic).match(u)))work.push({t:u==='/offline'?'page':'img',u:u,h:''});}
+    for(const pg of m.pages){const have=await pc.match(pg.u);if(!have||hashes[pg.u]!==pg.h)work.push({t:'page',u:pg.u,h:pg.h});}
+    for(const u of m.images){if(!(await ic.match(u)))work.push({t:'img',u:u});}
+    const total=work.length;let done=0,idx=0,seen=0;
+    async function one(w){
+      try{
+        const r=await fetch(w.u,{credentials:'same-origin'});
+        if(w.t==='page'){
+          if(r.redirected){login=true;return;}
+          if(r.status===404)return;
+          if(!r.ok){failed++;return;}
+          if(!(await storeIfCustomer(pc,w.u,r))){if(w.u==='/offline')failed++;else login=true;return;}
+          hashes[w.u]=w.h;
+        }else{if(r.ok)await ic.put(w.u,r);else if(r.status!==404)failed++;}
+      }catch(_){failed++;}
+    }
+    async function worker(){while(idx<work.length&&!login&&!full){const w=work[idx++];
+      if(w.t==='img'&&(++seen%8===0)&&!(await usageOk())){full=true;break;}
+      await one(w);done++;if(done%3===0||done===total)say({type:'progress',done:done,total:total});}}
+    await Promise.all([worker(),worker()]);
+    if(!login){
+      const keep=new Set(m.pages.map(p=>p.u));
+      for(const rq of await pc.keys()){const u=new URL(rq.url),k=u.pathname+u.search;if((/^\/p\//.test(k)||/^\/package\//.test(k))&&!keep.has(k))await pc.delete(rq);}
+    }
+    await mc.put('/__hashes',new Response(JSON.stringify(hashes)));
+  }catch(e){failed++;}
+  finally{syncing=false;}
+  say({type:'done',rev:m.rev,failed:failed,full:full,login:login,at:Date.now()});
+}
+self.addEventListener('message',e=>{const d=e.data||{};if(d.type==='sync'&&d.manifest)e.waitUntil(syncAll(d.manifest));});
 """
     r = Response(js, mimetype="application/javascript")
     r.headers["Service-Worker-Allowed"] = "/"
@@ -2372,6 +2449,7 @@ def profile():
 <div style="display:flex;gap:10px;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:6px">{% for g in gallery %}
 <a href="{{ url_for('web.product', pid=g['id']) }}" style="flex:none;width:96px;scroll-snap-align:start;text-decoration:none;color:inherit"><img src="{{ url_for('web.img', fid=g['photo_file_id']) }}" alt="" style="width:96px;height:96px;object-fit:cover;border-radius:12px;display:block"><div class="small" style="margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ g['name'] }}</div></a>{% endfor %}</div>
 <p class="mut small" style="margin:2px 0 0">Items you ordered or saved.</p>{% endif %}
+<div class="card" style="padding:14px;margin-top:14px" id="offstat"></div>
 <div class="card menu" style="margin-top:14px">
 <a href="{{ url_for('web.orders') }}">{{ icon('orders') }} My orders ({{ st.orders }})</a>
 <a href="{{ url_for('web.wishlist') }}">{{ icon('heart') }} Wishlist ({{ st.wish }})</a>
@@ -4419,6 +4497,7 @@ def auto_tick(flask_app, now=None, sync=None):
             usage_tick(flask_app)                                          # estimate Railway usage, warn near the limit
             backup_tick(flask_app)                                         # automatic backup to email / Telegram when due
             insights_tick(flask_app)                                       # measure yesterday's posts (own thread, every 20 minutes)
+            snap_tick(flask_app, now)                                      # daily Snapchat reminder
         except Exception as e:
             try:
                 set_setting("auto_err", f"{datetime.now(LAGOS):%d %b %H:%M} tick: {e}"[:300])
@@ -4575,6 +4654,9 @@ def admin_share():
 {% for m in j['msgs'] %}<div class="mut">{{ m }}</div>{% endfor %}</div>{% endfor %}</div>
 {% if busy %}<script>setTimeout(function(){location.reload()},4000);</script>{% endif %}{% endif %}
 <script>(function(){var s0="{{ sig }}";setInterval(function(){fetch("{{ url_for('web.admin_share_pulse') }}",{credentials:"same-origin"}).then(function(r){return r.json()}).then(function(d){if(d.sig!==s0)location.reload()}).catch(function(){})},10000)})();</script>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>👻 Snapchat</b>
+<p class="small mut" style="margin:6px 0">A picture of the day to send to your streak friends in one tap, with a daily reminder.</p>
+<div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_snapchat') }}">👻 Open Snapchat</a></div></div>
 <div class="card" style="padding:14px;margin-bottom:12px"><b>📈 Best times</b>
 <p class="small mut" style="margin:6px 0">Which hours and kinds of post reach the most people, with suggestions on which hours to switch off.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_share_insights') }}">📈 Open best times</a></div></div>
@@ -8080,3 +8162,311 @@ def admin_backup_ho_now():
     ok, msg = handover_push()
     flash(("✅ " if ok else "❌ ") + msg)
     return redirect(url_for("web.admin_backup"))
+
+
+# ================================================================== Snapchat: picture of the day, one-tap share, daily reminder
+SN_RETRY_HOURS = 3        # a reminder that is more than this late (app was off) is skipped for that day
+
+
+def _sn_eligible():
+    """Active, in-stock products that have a picture."""
+    rows = db().execute("SELECT id FROM products WHERE active=1 AND COALESCE(sold_out,0)=0").fetchall()
+    out = []
+    for r in rows:
+        try:
+            if [x for x in product_photos(r["id"]) if not x["sold_out"]]:
+                out.append(r["id"])
+        except Exception:
+            pass
+    return out
+
+
+def _sn_draw():
+    """Next product from a shuffled deck: no repeat until every product has had a turn."""
+    ok = set(_sn_eligible())
+    try:
+        deck = [p for p in json.loads(setting("sn_deck", "[]") or "[]") if p in ok]
+    except ValueError:
+        deck = []
+    if not deck:
+        deck = list(ok)
+        random.shuffle(deck)
+    if not deck:
+        return ""
+    pid = deck.pop(0)
+    set_setting("sn_deck", json.dumps(deck))
+    return pid
+
+
+def sn_today(force_new=False):
+    """The product for today (kept all day, so the reminder and the page agree). Returns product id or ''."""
+    today = datetime.now(LAGOS).strftime("%Y-%m-%d")
+    pid = setting("sn_pid", "")
+    if (setting("sn_date", "") != today or force_new or pid not in set(_sn_eligible())):
+        pid = _sn_draw()
+        set_setting("sn_pid", pid)
+        set_setting("sn_date", today)
+    return pid
+
+
+def snap_tick(flask_app, now=None):
+    """Called by the clock: once a day at the chosen time, tell the admin it is time for today's snap."""
+    try:
+        if setting("sn_on", "0") != "1":
+            return
+        now = now or datetime.now(LAGOS)
+        day = now.strftime("%Y-%m-%d")
+        if setting("sn_sent", "") == day:
+            return
+        hh, mm = (setting("sn_time", "09:00") or "09:00").split(":")
+        due = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        if now < due or (now - due).total_seconds() > SN_RETRY_HOURS * 3600:
+            return
+        set_setting("sn_sent", day)
+        pid = sn_today()
+        name = ""
+        if pid:
+            r = db().execute("SELECT name FROM products WHERE id=?", (pid,)).fetchone()
+            name = r["name"] if r else ""
+        push_admins("👻 Today's Snapchat snap", (f"{name}. " if name else "") + "Tap to send it to your streak friends.", url="/admin/snapchat", tag="snap")
+    except Exception:
+        pass
+
+
+@bp.get("/admin/snapchat")
+@admin_required
+def admin_snapchat():
+    pid = sn_today()
+    p = db().execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone() if pid else None
+    urls = []
+    if p:
+        n = len([x for x in product_photos(pid) if not x["sold_out"]]) or 1
+        urls = [url_for("web.product_share_photo", pid=pid, i=i) for i in range(min(n, 8))]
+    return admin_page("Snapchat", """<p><a href="{{ url_for('web.admin_share') }}">‹ Back</a></p><h2>👻 Snapchat</h2>
+{% if not p %}<div class="card" style="padding:14px">No product with a picture is available today.</div>{% else %}
+<div class="card" style="padding:14px;margin-bottom:12px">
+<p class="mut small" style="margin:0 0 8px">Today's snap: <b>{{ p['name'] }}</b> {% if urls|length > 1 %}· tap a picture to choose another one{% endif %}</p>
+<img id="pv" src="{{ urls[0] }}" alt="" style="width:100%;border-radius:12px;display:block">
+{% if urls|length > 1 %}<div style="display:flex;gap:6px;margin:8px 0;overflow-x:auto">{% for u in urls %}<img class="th" data-i="{{ loop.index0 }}" src="{{ u }}" alt="" style="width:64px;height:80px;object-fit:cover;border-radius:8px;border:3px solid {{ '#d4af37' if loop.first else 'transparent' }}">{% endfor %}</div>{% endif %}
+<p style="margin:10px 0 4px"><button class="btn gold" id="go" style="width:100%">👻 Send on Snapchat</button></p>
+<p class="mut small" id="msg" style="margin:6px 0 0">Tap, choose Snapchat in the menu, pick your streak friends and send.</p>
+<form method="post" action="{{ url_for('web.admin_snapchat_another') }}" style="margin-top:10px"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn alt sm">🔀 Another product</button></form></div>{% endif %}
+<div class="card" style="padding:14px"><b>Daily reminder</b>
+<form method="post" action="{{ url_for('web.admin_snapchat_settings') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if on }}> Remind me every day</label>
+<label class="l">Time (Nigeria time)</label><input type="time" name="time" value="{{ tm }}" required>
+<p class="mut small">You get a notification at that time. Tap it to open this page. Allow notifications for the app if you have not.</p>
+<p><button class="btn gold sm">Save</button></p></form></div>
+<script>
+(function(){var urls={{ urls|tojson }};var files={};var cur=0;var msg=document.getElementById('msg');var go=document.getElementById('go');if(!go)return;
+function load(i){if(files[i]||!urls[i])return Promise.resolve(files[i]);return fetch(urls[i],{credentials:'same-origin'}).then(function(r){if(!r.ok)throw 0;return r.blob()}).then(function(b){files[i]=new File([b],'hijab-snap.jpg',{type:'image/jpeg'});return files[i]})}
+load(0).catch(function(){});
+document.querySelectorAll('.th').forEach(function(t){t.onclick=function(){cur=+t.dataset.i;document.getElementById('pv').src=urls[cur];document.querySelectorAll('.th').forEach(function(x){x.style.borderColor='transparent'});t.style.borderColor='#d4af37';load(cur).catch(function(){})}});
+function save(f){var a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;document.body.appendChild(a);a.click();a.remove();msg.innerHTML='Your phone cannot open the share menu here, so the picture was saved. Open Snapchat and send it from your gallery.'}
+go.onclick=function(){var f=files[cur];if(!f){msg.textContent='Preparing the picture, tap again in a second.';load(cur).catch(function(){msg.textContent='Could not prepare the picture. Try again.'});return}
+var ok=false;try{ok=navigator.canShare&&navigator.canShare({files:[f]})}catch(e){}
+if(!ok)return save(f);
+navigator.share({files:[f]}).then(function(){msg.textContent='Sent to the share menu. Choose your friends in Snapchat.'},function(e){if(e&&e.name==='AbortError')return;if(e&&e.name==='NotAllowedError'){msg.textContent='Tap the button once more.'}else save(f)})}
+})();
+</script>""", p=p, urls=urls, on=setting("sn_on", "0") == "1", tm=setting("sn_time", "09:00"))
+
+
+@bp.post("/admin/snapchat/another")
+@admin_required
+def admin_snapchat_another():
+    sn_today(force_new=True)
+    return redirect(url_for("web.admin_snapchat"))
+
+
+@bp.post("/admin/snapchat/settings")
+@admin_required
+def admin_snapchat_settings():
+    f = request.form
+    tm = (f.get("time", "") or "09:00").strip()
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", tm):
+        tm = "09:00"
+    set_setting("sn_on", "1" if f.get("on") else "0")
+    set_setting("sn_time", tm)
+    set_setting("sn_sent", "")                                                # a changed time can still fire today
+    flash("Saved. " + (f"You will be reminded every day at {tm}." if f.get("on") else "The reminder is off."))
+    return redirect(url_for("web.admin_snapchat"))
+
+
+# ================================================================== offline mode: the whole shop saved on the customer's phone
+_OFF_CACHE = {"t": 0.0, "data": None}
+
+
+def _sig(*parts):
+    return hashlib.sha1(repr(parts).encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def offline_manifest_data():
+    """What a registered customer's phone should keep: every page, with a fingerprint per page, and every picture."""
+    now = time.time()
+    if _OFF_CACHE["data"] is not None and now - _OFF_CACHE["t"] < 60:
+        return _OFF_CACHE["data"]
+    d = db()
+    colors = d.execute("SELECT * FROM color_options WHERE active=1 ORDER BY id").fetchall()
+    colors_sig = _sig([tuple(r) for r in colors])
+    rows = d.execute("SELECT * FROM products WHERE active=1 ORDER BY name").fetchall()
+    pages, first_imgs, other_imgs, psigs = [], [], [], []
+    for r in rows:
+        ph = product_photos(r["id"])
+        fp = fabric_prices(r["id"])
+        s = _sig(tuple(r), [(x["file_id"], x["label"], x["sold_out"]) for x in ph], sorted(fp.items()), colors_sig)
+        psigs.append(s)
+        pages.append({"u": f"/p/{r['id']}", "h": s})
+        for i, x in enumerate(ph):
+            (first_imgs if i == 0 else other_imgs).append(f"/img/{x['file_id']}")
+    pk = d.execute("SELECT * FROM packages WHERE active=1 ORDER BY grp, name").fetchall()
+    pk_ids = [r["id"] for r in pk]
+    pk_items = d.execute("SELECT package_id,product_id,qty,category,position FROM package_items ORDER BY id").fetchall()
+    g = _sig(psigs, [tuple(r) for r in pk], [tuple(r) for r in pk_items], sorted(cats().items()), colors_sig)
+    lists = ["/", "/shop", "/new", "/packages"]
+    for c in cats():
+        lists.append("/shop?c=" + urllib.parse.quote(c))
+        for k, _lab in (CFG.get("SUBCATEGORIES", {}).get(c, []) or []):
+            lists.append("/shop?c=" + urllib.parse.quote(c) + "&s=" + urllib.parse.quote(k))
+    pages = [{"u": u, "h": g} for u in lists] + pages + [{"u": f"/package/{i}", "h": g} for i in pk_ids]
+    swatches = [f"/img/{r['photo_file_id']}" for r in colors if r["photo_file_id"]]
+    imgs, seen = [], set()
+    for u in swatches + first_imgs + [f"/package/{i}/cover.jpg" for i in pk_ids] + other_imgs:
+        if u not in seen:
+            seen.add(u)
+            imgs.append(u)
+    data = {"rev": g, "pages": pages, "images": imgs, "phone": CFG.get("PHONE1", ""),
+            "static": ["/offline", "/offline.js", "/brand/logo", "/brand/flyer", "/icon-192.png", "/manifest.webmanifest"]}
+    _OFF_CACHE.update(t=now, data=data)
+    return data
+
+
+@bp.get("/offline/manifest.json")
+def offline_manifest():
+    if not current_user():
+        abort(401)
+    return Response(json.dumps(offline_manifest_data()), mimetype="application/json", headers={"Cache-Control": "no-store"})
+
+
+@bp.get("/offline")
+def offline_page():
+    return page("Offline", """
+<div class="card" style="padding:24px;text-align:center"><div style="font-size:38px">📴</div>
+<h2 style="margin:8px 0">You are offline</h2>
+<p class="mut">This page needs the internet. You can still browse the saved shop, and you can order by phone.</p>
+<p><a class="btn gold" href="/shop">Browse the shop</a> <a class="btn alt" href="/">Home</a></p>
+<p><a class="btn" href="tel:{{ cfg.PHONE1 }}">📞 Call us</a></p></div>""")
+
+
+@bp.get("/offline.js")
+def offline_js():
+    return Response(OFFLINE_JS, mimetype="application/javascript", headers={"Cache-Control": "no-cache"})
+
+
+OFFLINE_JS = r"""
+(function(){
+'use strict';
+function meta(n){var m=document.querySelector('meta[name="'+n+'"]');return m?m.getAttribute('content')||'':'';}
+function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(e){}return null;}
+var user=meta('ad-user'),phone=meta('ad-phone')||ls('ad_phone')||'';
+if(phone)ls('ad_phone',phone);
+function offline(){return window.__OFFLINE===1||navigator.onLine===false;}
+function el(h){var d=document.createElement('div');d.innerHTML=h;return d.firstChild;}
+function dateText(ts){if(!ts)return '';try{return new Date(+ts).toLocaleString([], {day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});}catch(e){return '';}}
+function smsLink(body){return 'sms:'+phone+(/iPhone|iPad|iPod/.test(navigator.userAgent)?'&':'?')+'body='+encodeURIComponent(body);}
+function sig(){return '\n\n'+(ls('ad_user')||user||'')+'\n(Sent from the AD FASHION app)';}
+
+/* ---------- offline mode ---------- */
+var done=false;
+function goOffline(){
+  if(done)return;done=true;
+  var at=dateText(ls('ad_at'));
+  var bar=el('<div id="offbar" style="position:sticky;top:0;z-index:99999;background:#fff4d6;color:#5c4300;padding:9px 12px;font:600 13px/1.35 system-ui,sans-serif;text-align:center;border-bottom:1px solid #e8d49a">📴 No connection. You are seeing the saved shop'+(at?' (prices as of '+at+')':'')+'. To order, call or text us.'+(phone?' <a href="tel:'+phone+'" style="display:inline-block;margin-left:6px;padding:4px 10px;border-radius:14px;background:#111;color:#e6c36b;text-decoration:none">📞 Call</a>':'')+'</div>');
+  document.body.insertBefore(bar,document.body.firstChild);
+  document.querySelectorAll('a[href*="wa.me"]').forEach(function(a){if(phone){a.setAttribute('href','tel:'+phone);a.textContent='📞 Call us';}});
+  document.querySelectorAll('form').forEach(function(f){
+    if((f.getAttribute('method')||'get').toLowerCase()==='post'){f.addEventListener('submit',function(e){e.preventDefault();alert('You are offline. Please call us to order.');});}
+  });
+  var addp=document.querySelector('form[action*="/cart/add"]'),addk=document.querySelector('form[action*="/package/"][action$="/add"]');
+  if(addp)productOrder(addp,false);else if(addk)productOrder(addk,true);
+  searchFilter();
+  window.addEventListener('online',function(){var b=document.getElementById('offbar');if(b){b.innerHTML='✅ Back online. <a href="" onclick="location.reload();return false" style="color:#111;text-decoration:underline">Tap to refresh</a>';b.style.background='#dff3e4';}});
+}
+function labelOf(inp){var l=inp.closest('label');return l?(l.querySelector('b')?l.querySelector('b').textContent:l.textContent).replace(/\s+/g,' ').trim():inp.value;}
+function productOrder(form,isPkg){
+  var head=document.querySelector('h1')||document.querySelector('h2');
+  var name=head?head.textContent.trim():document.title;
+  var pidEl=form.querySelector('input[name=pid]');
+  var pidMatch=location.pathname.match(/\/(?:p|package)\/([^\/]+)/);
+  var pid=pidEl?pidEl.value:(pidMatch?pidMatch[1]:'');
+  form.querySelectorAll('button').forEach(function(b){if(!b.closest('.qty'))b.style.display='none';});
+  function body(){
+    var L=['Hello AD FASHION, I want to order:',name+' (ID: '+pid+')'];
+    form.querySelectorAll('input[type=radio]:checked').forEach(function(r){
+      if(r.name==='fabric')L.push('Fabric: '+labelOf(r));
+      else if(r.name==='color')L.push('Colour: #'+r.value);
+      else L.push(labelOf(r));
+    });
+    form.querySelectorAll('select').forEach(function(s){if(s.selectedIndex>=0)L.push(s.options[s.selectedIndex].text.trim());});
+    var q=form.querySelector('input[name=qty]');if(q&&q.value)L.push('Quantity: '+q.value);
+    var pr=document.getElementById('price');if(pr)L.push('Price shown: '+pr.textContent.trim().split('  ')[0]);
+    return L.join('\n')+sig();
+  }
+  var box=el('<div style="margin-top:16px"><p style="margin:0 0 8px;font-weight:700">Order by phone</p><div style="display:flex;gap:8px;flex-wrap:wrap"><a id="ocall" class="btn gold grow" style="text-align:center;text-decoration:none" href="tel:'+phone+'">📞 Call to order</a><a id="osms" class="btn grow" style="text-align:center;text-decoration:none" href="#">💬 Text to order</a></div><p class="mut small" style="margin:8px 0 0">The text already contains the product name, number and your choices.</p></div>');
+  form.appendChild(box);
+  var sa=box.querySelector('#osms');function upd(){sa.setAttribute('href',smsLink(body()));}upd();form.addEventListener('change',upd);form.addEventListener('input',upd);sa.addEventListener('click',upd);
+}
+function searchFilter(){
+  var f=document.querySelector('form[method=get] input[name=q]');if(!f)return;
+  var form=f.closest('form');
+  form.addEventListener('submit',function(e){e.preventDefault();var q=f.value.trim().toLowerCase();
+    document.querySelectorAll('.grid .pc').forEach(function(c){c.style.display=(!q||c.textContent.toLowerCase().indexOf(q)>-1)?'':'none';});});
+}
+
+/* ---------- saving the shop on the phone ---------- */
+var toast=null;
+function showToast(t,keep){if(!toast){toast=el('<div style="position:fixed;left:12px;right:12px;bottom:76px;z-index:99998;background:#111;color:#e6c36b;padding:10px 14px;border-radius:12px;font:600 13px/1.3 system-ui,sans-serif;text-align:center;box-shadow:0 4px 18px #0006"></div>');document.body.appendChild(toast);}
+  toast.textContent=t;if(!keep)setTimeout(function(){if(toast){toast.remove();toast=null;}},3000);}
+function status(){
+  var s=document.getElementById('offstat');if(!s)return;
+  var st=ls('ad_state'),at=dateText(ls('ad_at'));
+  var txt=st==='ok'?'✅ The whole shop is saved on this phone. Last updated '+at+'.':(st==='partial'?'⚠️ Part of the shop is saved. Tap Update to finish.':'Not saved yet. Connect to the internet and tap Update.');
+  s.innerHTML='<b>📴 Offline mode</b><p class="mut small" style="margin:6px 0">'+txt+' You can browse everything without internet. To order offline, you call or text.</p><button class="btn alt sm" id="offupd">Update now</button>';
+  document.getElementById('offupd').onclick=function(){ls('ad_checked','0');ls('ad_state',null);check(true);};
+}
+function check(force){
+  if(!user||offline()||!('serviceWorker' in navigator))return;
+  navigator.serviceWorker.ready.then(function(reg){
+    var last=+ls('ad_checked')||0;
+    if(!force&&Date.now()-last<20*60*1000&&ls('ad_state')==='ok')return;
+    return fetch('/offline/manifest.json',{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok||r.redirected)throw 0;return r.json();}).then(function(m){
+      ls('ad_checked',String(Date.now()));if(m.phone){phone=m.phone;ls('ad_phone',m.phone);}
+      if(!force&&ls('ad_rev')===m.rev&&ls('ad_state')==='ok')return;
+      try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
+      var sw=reg.active||navigator.serviceWorker.controller;if(sw){showToast('Saving the shop for offline use…',true);sw.postMessage({type:'sync',manifest:m});}
+    });
+  }).catch(function(){});
+}
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.addEventListener('message',function(e){
+    var d=e.data||{};
+    if(d.type==='progress'&&d.total){showToast('Saving the shop for offline use… '+Math.round(100*d.done/d.total)+'%',true);}
+    if(d.type==='done'){
+      if(d.login){showToast('Please log in again to save the shop for offline use.');ls('ad_state',null);}
+      else{ls('ad_state',(d.failed||d.full)?'partial':'ok');ls('ad_at',String(d.at));if(!d.failed&&!d.full)ls('ad_rev',(d.rev||''));
+        showToast(d.full?'Phone storage is nearly full. Part of the shop was saved.':(d.failed?'Part of the shop was saved. It will finish next time.':'✅ The shop is saved for offline use.'));}
+      status();
+    }
+  });
+}
+function start(){
+  if(offline()){goOffline();return;}
+  window.addEventListener('offline',goOffline);
+  if(!user){                                   /* logged out: forget what was saved for the last customer */
+    if(ls('ad_user')||ls('ad_rev')){try{caches.delete('ad-pages-v1');caches.delete('ad-meta-v1');}catch(e){}['ad_user','ad_rev','ad_state','ad_at','ad_checked'].forEach(function(k){ls(k,null);});}
+    return;
+  }
+  ls('ad_user',user);status();setTimeout(function(){check(false);},1800);
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
+})();
+"""
