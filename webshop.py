@@ -3657,6 +3657,10 @@ def _pub_sig(fid):
 
 
 def site_base():
+    if poster_mode():                       # the posting host serves its own pictures and videos to Facebook and Instagram
+        own = (os.environ.get("POSTER_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or setting("pw_self", "")).rstrip("/")
+        if own:
+            return own
     env = os.environ.get("SITE_URL")
     if env:
         return env.rstrip("/")
@@ -8567,6 +8571,7 @@ def poster_ping():
     """Railway wakes this host and takes back what it posted."""
     if not _pw_key_ok(request.form.get("key", "")):
         return Response("Not allowed.", status=403, mimetype="text/plain")
+    set_setting("pw_self", request.host_url.rstrip("/"))                  # this host learns its own public address from Railway's call
     con = sqlite3.connect(CFG["DB"], timeout=30)
     try:
         info = {"ok": 1, "state": _pw_state_settings(con), "rows": _pw_rows_dump(con),
@@ -8593,7 +8598,7 @@ def poster_sync():
 @bp.before_app_request
 def _poster_block():
     """The posting host never serves the shop."""
-    if poster_mode() and request.endpoint not in ("web.poster_ping", "web.poster_sync", "web.health", "web.robots"):
+    if poster_mode() and request.endpoint not in ("web.poster_ping", "web.poster_sync", "web.health", "web.robots", "web.pubimg", "web.pubvid", "web.pubpkg"):
         return Response("AD FASHION posting host. Nothing to see here.", status=200, mimetype="text/plain")
 
 
