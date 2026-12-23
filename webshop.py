@@ -149,10 +149,20 @@ def svg_icon(name):
 
 
 # ------------------------------------------------------------------ db
+_WAL_SET = [False]
+
+
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(CFG["DB"])
+        g.db = sqlite3.connect(CFG["DB"], timeout=60)             # wait up to a minute instead of failing with "database is locked"
         g.db.row_factory = sqlite3.Row
+        try:
+            g.db.execute("PRAGMA busy_timeout=60000")
+            if not _WAL_SET[0]:                                    # readers and the one writer no longer block each other
+                if str(g.db.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower() == "wal":
+                    _WAL_SET[0] = True                             # if the database was busy it simply tries again next time
+        except Exception:
+            pass
     return g.db
 
 
