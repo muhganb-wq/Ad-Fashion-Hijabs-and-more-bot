@@ -4057,18 +4057,83 @@ def fresh_reel_caption(p, plat, start=0):
     return cap + " " + time.strftime("%d%b")
 
 
+# ---- Stories: every photo or Reel that goes to Facebook / Instagram is also put on that platform's Story (best effort, never stops the post)
+def stories_on():
+    return setting("story_on", "1") == "1"
+
+
+def _story_note(label, err=""):
+    try:
+        now = f"{datetime.now(LAGOS):%d %b %H:%M}"
+        if err:
+            set_setting("auto_err_story", f"{now} {label}: {err}"[:300])
+        else:
+            set_setting("auto_last_story", f"{now} {label} Story posted")
+            set_setting("auto_err_story", "")
+    except Exception:
+        pass
+
+
+def _fb_story_photo(url):
+    page, tok = setting("meta_fb_page_id"), setting("meta_page_token")
+    pid = _graph("POST", f"/{page}/photos", {"url": url, "published": "false", "access_token": tok})["id"]
+    _graph("POST", f"/{page}/photo_stories", {"photo_id": pid, "access_token": tok})
+
+
+def _fb_story_video(url):
+    page, tok = setting("meta_fb_page_id"), setting("meta_page_token")
+    s = _graph("POST", f"/{page}/video_stories", {"upload_phase": "start", "access_token": tok})
+    urllib.request.urlopen(urllib.request.Request(s["upload_url"], data=b"", method="POST",
+                                                  headers={"Authorization": "OAuth " + tok, "file_url": url}), timeout=120).read()
+    _graph("POST", f"/{page}/video_stories", {"upload_phase": "finish", "video_id": s["video_id"], "access_token": tok})
+
+
+def _ig_story(url, video=False):
+    base, tok = _ig_target()
+    ig = setting("meta_ig_id")
+    params = {"media_type": "STORIES", ("video_url" if video else "image_url"): url, "access_token": tok}
+    cid = _graph("POST", f"/{ig}/media", params, base=base)["id"]
+    _ig_wait(cid, tok, base, tries=70 if video else 45, pause=3 if video else 2)
+    _ig_publish(ig, cid, tok, base)
+
+
+def add_story(plat, url, video=False):
+    """plat 'fb' or 'ig'. Runs after the normal post worked. Any failure is only noted, the post itself stays a success."""
+    if not stories_on() or not url:
+        return
+    label = "Facebook" if plat == "fb" else "Instagram"
+    try:
+        if plat == "fb":
+            (_fb_story_video if video else _fb_story_photo)(url)
+        else:
+            try:
+                _ig_story(url, video)
+            except RuntimeError as e:
+                m = str(e).lower()
+                if ("does not exist" in m or "unsupported post request" in m) and _ig_heal():
+                    _ig_story(url, video)
+                else:
+                    raise
+        _story_note(label)
+    except Exception as e:
+        _story_note(label, str(e))
+
+
+
 def post_facebook(img_urls, caption):
     if isinstance(img_urls, str):
         img_urls = [img_urls]
     page, tok = setting("meta_fb_page_id"), setting("meta_page_token")
     if len(img_urls) == 1:
         r = _graph("POST", f"/{page}/photos", {"url": img_urls[0], "caption": caption, "access_token": tok})
+        add_story("fb", img_urls[0])
         return r.get("post_id") or r.get("id", "")
     ids = []
     for u in img_urls:                           # upload every photo unpublished, then attach them all to ONE post
         ids.append(_graph("POST", f"/{page}/photos", {"url": u, "published": "false", "access_token": tok})["id"])
     r = _graph("POST", f"/{page}/feed", {"message": caption, "access_token": tok,
                                           "attached_media": json.dumps([{"media_fbid": i} for i in ids])})
+    add_story("fb", img_urls[0])
     return r.get("id", "")
 
 
@@ -4125,12 +4190,15 @@ def _ig_heal():
 
 def post_instagram(img_urls, caption):
     try:
-        return _post_instagram(img_urls, caption)
+        rid = _post_instagram(img_urls, caption)
     except RuntimeError as e:
         m = str(e).lower()
         if ("does not exist" in m or "unsupported post request" in m) and _ig_heal():
-            return _post_instagram(img_urls, caption)
-        raise
+            rid = _post_instagram(img_urls, caption)
+        else:
+            raise
+    add_story("ig", img_urls if isinstance(img_urls, str) else img_urls[0])
+    return rid
 
 
 def _post_instagram(img_urls, caption):
@@ -4606,7 +4674,8 @@ def auto_status():
         best.sort()
         return " · ".join(f"{s:%a %H:%M}" for s, pt in best) or "off"
     return {"next_gen": nxt_gen(), "alive": age is not None and age < 90, "age": age, "last": setting("auto_last", ""), "err": setting("auto_err", ""),
-            "next_photo": nxt("photo"), "next_reel": nxt("reel")}
+            "next_photo": nxt("photo"), "next_reel": nxt("reel"),
+            "story_last": setting("auto_last_story", ""), "story_err": setting("auto_err_story", "")}
 
 
 @bp.post("/admin/share/auto")
@@ -4619,6 +4688,7 @@ def admin_share_auto():
     set_setting("auto_reel_off_hours", ",".join(str(h) for h in REEL_HOURS if not request.form.get(f"rl{h}")))
     set_setting("auto_fb", "1" if request.form.get("auto_fb") else "0")
     set_setting("auto_ig", "1" if request.form.get("auto_ig") else "0")
+    set_setting("story_on", "1" if request.form.get("story_on") else "0")
     if not was_on and (auto_photo_on() or auto_reel_on()):      # switching on: do not fire the slot that just passed
         for kind, s in _due_slots(datetime.now(LAGOS)):
             set_setting("auto_done_" + _slot_key(kind, s), "1")
@@ -4695,6 +4765,8 @@ def admin_share():
 <label class="opt"><input type="checkbox" name="reel_on" value="1" {{ 'checked' if ron }}><span class="grow"><b>🎬 Reel every 2 hours</b><div class="small mut">A random product made into a Reel with music, at half past the hour.</div></span></label>
 <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin:8px 0">{% for h in range(0,24,2) %}<label class="small" style="text-align:center;border:1px solid var(--line,#ddd);border-radius:8px;padding:6px 0;display:block"><input type="checkbox" name="rl{{ h }}" value="1" {{ 'checked' if h in rhours }} style="display:block;margin:0 auto 2px">{{ '%02d'|format(h) }}:30</label>{% endfor %}</div>
 <div class="small" style="margin:8px 0">{% if rdy.fb %}<label><input type="checkbox" name="auto_fb" value="1" {{ 'checked' if af else '' }}> Facebook</label> {% endif %}{% if rdy.ig %}<label style="margin-left:10px"><input type="checkbox" name="auto_ig" value="1" {{ 'checked' if ai else '' }}> Instagram</label>{% endif %}</div>
+<label class="opt"><input type="checkbox" name="story_on" value="1" {{ 'checked' if story_on }}><span class="grow"><b>⭕ Also put every post on the Story</b><div class="small mut">Each photo and Reel that goes to Facebook or Instagram is also shown on that Story for 24 hours. A swipe post uses its first photo.</div></span></label>
+{% if st.story_last %}<p class="small mut" style="margin:0 0 6px">Last Story: {{ st.story_last }}</p>{% endif %}{% if st.story_err %}<p class="small" style="color:#c0392b;margin:0 0 6px">Story problem: {{ st.story_err }}</p>{% endif %}
 <p class="mut small" style="margin:0 0 8px">Sold-out products are never posted. Your own manual posts are separate and never change this schedule.</p>
 <div class="row"><button class="btn gold sm">Save</button>{% if nxt %}<a class="btn alt sm" href="{{ url_for('web.admin_share_reel', pid=nxt['id']) }}">🎬 Preview a Reel</a>{% endif %}</div></form>
 <form method="post" action="{{ url_for('web.admin_share_auto_run') }}" style="margin:-4px 0 12px"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn alt sm">▶ Post a random product now</button></form>{% endif %}
@@ -4710,7 +4782,7 @@ def admin_share():
 {{ '✅' if r['status']=='ok' else '❌' }} {{ r['platform']|title }}{% if r['auto'] %} 🤖{% endif %} · {{ r['name'] or r['product_id'] }} · {{ r['created_at'][:16] }}{% if r['error'] %}<div class="mut">{{ r['error'] }}</div>{% endif %}</div>{% endfor %}{% endif %}""",
                       rdy=rdy, prods=prods, share_text=share_text, recent=recent, fb_name=setting("meta_page_name"), ig_name=setting("meta_ig_name"),
                       af=setting("auto_fb", "1") == "1", ai=setting("auto_ig", "1") == "1",
-                      st=auto_status(), gon=auto_gen_on(), gt=gen_times(), gn=gen_per_part(), pon=auto_photo_on(), ron=auto_reel_on(), phours=photo_hours(), rhours=reel_hours(),
+                      st=auto_status(), gon=auto_gen_on(), gt=gen_times(), gn=gen_per_part(), pon=auto_photo_on(), ron=auto_reel_on(), story_on=stories_on(), phours=photo_hours(), rhours=reel_hours(),
                       nxt=pick_auto_product("reel"), jobs=_jobs, busy=any(j["status"] in ("queued", "working") for j in _jobs), sig=_job_sig())
 
 
@@ -5875,12 +5947,15 @@ def admin_reelfile(name):
 # ---------------------------------------------------------------- posting a Reel
 def post_instagram_reel(video_url, caption, cover_url=None):
     try:
-        return _post_instagram_reel(video_url, caption, cover_url)
+        rid = _post_instagram_reel(video_url, caption, cover_url)
     except RuntimeError as e:
         m = str(e).lower()
         if ("does not exist" in m or "unsupported post request" in m) and _ig_heal():
-            return _post_instagram_reel(video_url, caption, cover_url)
-        raise
+            rid = _post_instagram_reel(video_url, caption, cover_url)
+        else:
+            raise
+    add_story("ig", video_url, video=True)
+    return rid
 
 
 def _post_instagram_reel(video_url, caption, cover_url=None):
@@ -5923,6 +5998,7 @@ def post_facebook_reel(video_url, caption, info=None, cover_bytes=None):
                                                  "video_state": "PUBLISHED", "description": caption, "access_token": tok})
         if cover_bytes:
             _fb_set_cover(s["video_id"], tok, cover_bytes)
+        add_story("fb", video_url, video=True)
         return s["video_id"]
     except Exception:
         # Fall back to an ordinary Facebook video if the Reel route is refused (Facebook then fetches the file later).
@@ -8576,7 +8652,11 @@ def poster_ping():
     try:
         info = {"ok": 1, "state": _pw_state_settings(con), "rows": _pw_rows_dump(con),
                 "products": con.execute("SELECT COUNT(*) FROM products").fetchone()[0],
-                "synced_at": (con.execute("SELECT value FROM settings WHERE key='pw_synced_at'").fetchone() or [""])[0]}
+                "synced_at": (con.execute("SELECT value FROM settings WHERE key='pw_synced_at'").fetchone() or [""])[0],
+                "diag": {"beat": (con.execute("SELECT value FROM settings WHERE key='auto_beat'").fetchone() or ["0"])[0],
+                         "now": f"{datetime.now(LAGOS):%d %b %H:%M}",
+                         "tries": con.execute("SELECT COUNT(*) FROM settings WHERE key LIKE 'auto_try%'").fetchone()[0],
+                         "photo_on": (con.execute("SELECT value FROM settings WHERE key='auto_photo_on'").fetchone() or ["1"])[0]}}
     finally:
         con.close()
     return Response(json.dumps(info), mimetype="application/json", headers={"Cache-Control": "no-store"})
@@ -8668,6 +8748,10 @@ def pw_cycle(force=False):
                 time.sleep(5)
         info = json.loads(raw)
         _pw_apply_state(info)
+        try:
+            set_setting("pw_diag", json.dumps({"at": int(time.time()), **(info.get("diag") or {})}))
+        except Exception:
+            pass
         set_setting("pw_ok_at", str(int(time.time())))
         fp = _pw_fingerprint()
         age = time.time() - (to_float(setting("pw_sync_at", "0")) or 0)
@@ -8740,23 +8824,38 @@ def poster_tick(flask_app):
         pass
 
 
+def _pw_diag_view():
+    try:
+        d = json.loads(setting("pw_diag", "") or "{}")
+    except ValueError:
+        d = {}
+    if not d:
+        return None
+    beat = to_int(d.get("beat", "0"), 0) or 0
+    age = int(d.get("at", 0)) - beat if beat else None
+    clock = "not started yet" if age is None else (f"running (last tick {age} s before the check)" if age < 120 else f"STOPPED or asleep (last tick {age // 60} min before the check)")
+    return {"clock": clock, "now": d.get("now", "?"), "tries": d.get("tries", 0),
+            "last": setting("auto_last", "") or "nothing yet", "err": setting("auto_err", "")}
+
+
 @bp.get("/admin/poster")
 @admin_required
 def admin_poster():
     ago = lambda ts: (f"{int((time.time() - ts) / 60)} min ago" if ts else "never")
     ok_at, sync_at = to_float(setting("pw_ok_at", "0")) or 0, to_float(setting("pw_sync_at", "0")) or 0
     return admin_page("Posting host", """<p><a href="{{ url_for('web.admin_share') }}">‹ Back</a></p><h2>📡 Posting host</h2>
-<p class="mut small">A second host (Koyeb) does ALL the posting: Facebook, Instagram, Reels, Snapchat reminder and Best times. Railway stays the shop. Railway wakes the posting host every 10 minutes, sends it your newest shop data and takes back what it posted.</p>
+<p class="mut small">A second host (Render) does ALL the posting: Facebook, Instagram, Reels, Snapchat reminder and Best times. Railway stays the shop. Railway wakes the posting host every 10 minutes, sends it your newest shop data and takes back what it posted.</p>
 <div class="card" style="padding:14px;margin-bottom:12px"><b>Status</b>
 <p class="small" style="margin:6px 0">{% if active %}✅ The posting host is doing the posting. Railway is not posting.{% elif on %}⚠️ Switched on, but {{ 'Railway is posting by itself because the posting host is not answering.' if fb else 'posting is paused because the posting host is not answering.' }}{% else %}Switched off: Railway does the posting.{% endif %}</p>
 <p class="small mut" style="margin:0">Last answer: {{ ok_ago }} · Last shop data sent: {{ sync_ago }}</p>
 {% if err %}<p class="small" style="color:#b3261e;margin:6px 0 0">{{ err }}</p>{% endif %}
+{% if dg %}<p class="small" style="margin:8px 0 0"><b>Posting host check</b><br>Its clock: {{ dg.clock }}<br>Its time now: {{ dg.now }} · Slots tried so far: {{ dg.tries }}<br>Last result: {{ dg.last }}{% if dg.err %}<br><span style="color:#b3261e">Last error: {{ dg.err }}</span>{% endif %}</p>{% endif %}
 <form method="post" action="{{ url_for('web.admin_poster_now') }}" style="margin-top:10px"><input type="hidden" name="csrf" value="{{ csrf }}">
 <button class="btn gold sm" name="a" value="wake">⚡ Wake and update now</button> <button class="btn alt sm" name="a" value="full">📦 Send everything again</button></form></div>
 <div class="card" style="padding:14px;margin-bottom:12px"><b>Settings</b>
 <form method="post" action="{{ url_for('web.admin_poster_save') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
-<label class="l">Posting host address</label><input name="addr" value="{{ addr }}" placeholder="https://your-name.koyeb.app" autocapitalize="off">
-<label class="l">Posting key {% if has_key %}<span class="mut">(saved, leave empty to keep)</span>{% endif %}</label><input name="key" placeholder="the POSTER_KEY you set on Koyeb" autocapitalize="off">
+<label class="l">Posting host address</label><input name="addr" value="{{ addr }}" placeholder="https://your-name.onrender.com" autocapitalize="off">
+<label class="l">Posting key {% if has_key %}<span class="mut">(saved, leave empty to keep)</span>{% endif %}</label><input name="key" placeholder="the POSTER_KEY you set on Render" autocapitalize="off">
 <label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if on }}> Let the posting host do the posting</label>
 <label class="l"><input type="checkbox" name="fb" value="1" {{ 'checked' if fb }}> If it stops answering, let Railway post by itself</label>
 <p class="mut small">The safety option keeps your posts going if Koyeb is down, but it uses Railway's memory while that lasts. Turn it off if you prefer to pause posting instead.</p>
@@ -8768,7 +8867,7 @@ def admin_poster():
 <li>Environment variables: <b>BOT_TOKEN</b> (the same), <b>POSTER_KEY</b> (a long secret you invent), <b>SITE_URL</b> (your Railway address), <b>PORT</b>=8000.</li>
 <li>Deploy, copy the Koyeb address, paste it above with the same key, switch on, Save, then tap Wake and update now.</li></ol></div>""",
                       active=pw_active(), on=setting("pw_on", "0") == "1", fb=setting("pw_fallback", "1") == "1", addr=setting("pw_addr", ""),
-                      has_key=bool(setting("pw_key", "")), err=setting("pw_err", ""), ok_ago=ago(ok_at), sync_ago=ago(sync_at))
+                      has_key=bool(setting("pw_key", "")), err=setting("pw_err", ""), ok_ago=ago(ok_at), sync_ago=ago(sync_at), dg=_pw_diag_view())
 
 
 @bp.post("/admin/poster/save")
