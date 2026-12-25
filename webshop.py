@@ -3998,12 +3998,19 @@ def _build(p, platform, shuffle=0):
         rest = [w for w in rnd.choice(tags).split() if w != "#ADFashion"]
         picked = ["#ADFashion"] + rnd.sample(rest, min(3, len(rest))) + ([f"#{tag}"] if tag else [])
         lines.append(" ".join(picked[:5]))                 # Instagram now allows at most 5 hashtags per post
+    elif platform == "wa":                                  # WhatsApp group: no links at all, just the number to message
+        lines.append(rnd.choice(_ORDER_WA) + (f" {'+' if not str(wa).startswith('+') else ''}{wa}" if wa else ""))
+        lines.append("📍 Bauchi, Nigeria · Delivery nationwide")
     else:
         lines.append(rnd.choice(_ORDER_FB).format(site=site))
         if wa:
             lines.append(f"💬 WhatsApp: https://wa.me/{wa}")
         lines.append("📍 Bauchi, Nigeria · Delivery nationwide")
     return "\n\n".join(lines), oi, ei
+
+
+_ORDER_WA = ["📲 To order, message us on WhatsApp:", "💬 Want it? Chat with us:", "🛍️ Order by WhatsApp:", "📩 Send us a message to order:",
+             "✅ Ready to order? Message:", "📞 Order or ask anything on WhatsApp:", "🛒 Get yours, message us:", "💌 Reserve yours on WhatsApp:"]
 
 
 def make_caption(p, platform, shuffle=0):
@@ -4529,6 +4536,7 @@ def _run_slot(flask_app, kind, skey):
                          (p["id"] if p else "", status, json.dumps(msgs), jid))
             if good and not bad:                           # finished only when every wanted platform has it
                 set_setting("auto_done_" + skey, "1")
+                set_setting("auto_err", "")                # an old problem notice goes away once a post works
             set_setting("auto_last", f"{datetime.now(LAGOS):%d %b %H:%M} · {'Shop Reel' if kind.startswith('gen') else 'Reel' if kind == 'reel' else 'Photo'} · "
                                      f"{p['name'] if p else '-'} · {status}")
             db().commit()
@@ -4583,6 +4591,7 @@ def auto_tick(flask_app, now=None, sync=None):
                 usage_tick(flask_app)                                      # estimate Railway usage, warn near the limit
                 backup_tick(flask_app)                                     # automatic backup to email / Telegram when due
                 poster_tick(flask_app)                                     # wake the posting host and take back what it posted
+                wa_tick(flask_app, now)                                    # reminder to send a product to the WhatsApp group
             if not delegated:
                 insights_tick(flask_app)                                   # measure yesterday's posts (own thread, every 20 minutes)
                 snap_tick(flask_app, now)                                  # daily Snapchat reminder
@@ -4747,6 +4756,9 @@ def admin_share():
 <div class="card" style="padding:14px;margin-bottom:12px"><b>📡 Posting host</b>
 <p class="small mut" style="margin:6px 0">Let a second free host do all the posting so Railway only runs the shop.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_poster') }}">📡 Open posting host</a></div></div>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>💬 WhatsApp group</b>
+<p class="small mut" style="margin:6px 0">A product with its own new caption (no link) to send to the shop group in two taps, with reminders.</p>
+<div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_whatsapp') }}">💬 Open WhatsApp group</a></div></div>
 <div class="card" style="padding:14px;margin-bottom:12px"><b>👻 Snapchat</b>
 <p class="small mut" style="margin:6px 0">A picture of the day to send to your streak friends in one tap, with a daily reminder.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_snapchat') }}">👻 Open Snapchat</a></div></div>
@@ -8405,6 +8417,169 @@ def admin_snapchat_settings():
     return redirect(url_for("web.admin_snapchat"))
 
 
+# ================================================================== WhatsApp group: product + its own caption, one-tap share, reminders
+WA_LATE_HOURS = 3         # a reminder more than this late (app was off) is skipped
+
+
+def _wa_times():
+    out = []
+    for t in (setting("wa_times", "10:00") or "").split(","):
+        t = t.strip()
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) and t not in out:
+            out.append(t)
+    return out[:4]
+
+
+def _wa_draw_pid():
+    """Next product from its own shuffled deck: no repeat until every product has had a turn."""
+    ok = set(_sn_eligible())
+    try:
+        deck = [x for x in json.loads(setting("wa_deck", "[]") or "[]") if x in ok]
+    except ValueError:
+        deck = []
+    if not deck:
+        deck = list(ok)
+        random.shuffle(deck)
+    if not deck:
+        return ""
+    pid = deck.pop(0)
+    set_setting("wa_deck", json.dumps(deck))
+    return pid
+
+
+def wa_new_caption(p):
+    """A caption never used before in the group (kept: the last 800), without any link."""
+    try:
+        used = json.loads(setting("wa_used", "[]") or "[]")
+    except ValueError:
+        used = []
+    start, cap, h = random.randrange(100000), "", ""
+    for k in range(400):
+        cap = _build(p, "wa", start + k)[0]
+        h = hashlib.sha1(_norm(cap).encode()).hexdigest()[:12]
+        if h not in used:
+            break
+    else:
+        cap += "\n\n🗓️ " + datetime.now(LAGOS).strftime("%d %b %Y, %H:%M")
+        h = hashlib.sha1(_norm(cap).encode()).hexdigest()[:12]
+    used.append(h)
+    set_setting("wa_used", json.dumps(used[-800:]))
+    return cap
+
+
+def wa_current(new_product=False, new_caption=False):
+    """(product row or None, caption). Keeps the same product and caption until a new one is asked for."""
+    pid = setting("wa_pid", "")
+    if new_product or pid not in set(_sn_eligible()):
+        pid = _wa_draw_pid()
+        set_setting("wa_pid", pid)
+        new_caption = True
+    p = db().execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone() if pid else None
+    if not p:
+        return None, ""
+    if new_caption or not setting("wa_cap", ""):
+        set_setting("wa_cap", wa_new_caption(p))
+    return p, setting("wa_cap", "")
+
+
+def wa_tick(flask_app, now=None):
+    """Called by the clock on the shop host: at each chosen time, pick a product and tell the admin."""
+    try:
+        if setting("wa_on", "0") != "1":
+            return
+        now = now or datetime.now(LAGOS)
+        day = now.strftime("%Y-%m-%d")
+        try:
+            sent = json.loads(setting("wa_sent", "{}") or "{}")
+        except ValueError:
+            sent = {}
+        if sent.get("day") != day:
+            sent = {"day": day, "t": []}
+        for tm in _wa_times():
+            hh, mm = tm.split(":")
+            due = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+            if now < due or (now - due).total_seconds() > WA_LATE_HOURS * 3600 or tm in sent["t"]:
+                continue
+            sent["t"].append(tm)
+            set_setting("wa_sent", json.dumps(sent))
+            p, _cap = wa_current(new_product=True)
+            push_admins("💬 Time for the WhatsApp group", (f"{p['name']}. " if p else "") + "Tap to send it with its caption.", url="/admin/whatsapp", tag="wa")
+            break
+    except Exception:
+        pass
+
+
+@bp.get("/admin/whatsapp")
+@admin_required
+def admin_whatsapp():
+    p, cap = wa_current()
+    urls = []
+    if p:
+        n = len([x for x in product_photos(p["id"]) if not x["sold_out"]]) or 1
+        urls = [url_for("web.product_share_photo", pid=p["id"], i=i) for i in range(min(n, 8))]
+    return admin_page("WhatsApp group", """<p><a href="{{ url_for('web.admin_share') }}">‹ Back</a></p><h2>💬 WhatsApp group</h2>
+{% if not p %}<div class="card" style="padding:14px">No product with a picture is available.</div>{% else %}
+<div class="card" style="padding:14px;margin-bottom:12px">
+<p class="mut small" style="margin:0 0 8px"><b>{{ p['name'] }}</b>{% if urls|length > 1 %} · tap pictures to add or remove them (gold border = will be sent){% endif %}</p>
+<img id="pv" src="{{ urls[0] }}" alt="" style="width:100%;border-radius:12px;display:block">
+{% if urls|length > 1 %}<div style="display:flex;gap:6px;margin:8px 0;overflow-x:auto">{% for u in urls %}<img class="th" data-i="{{ loop.index0 }}" src="{{ u }}" alt="" style="width:64px;height:80px;object-fit:cover;border-radius:8px;border:3px solid {{ '#d4af37' if loop.first else 'transparent' }}">{% endfor %}</div>{% endif %}
+<label class="l">Caption (a new one every time, no link; you can edit it)</label>
+<textarea id="cap" rows="9" style="width:100%">{{ cap }}</textarea>
+<p style="margin:10px 0 4px"><button class="btn gold" id="go" style="width:100%">💬 Send to WhatsApp group</button></p>
+<p class="mut small" id="msg" style="margin:6px 0 0">Tap, choose WhatsApp, pick the shop group and send. The caption is copied too, in case your phone drops it: paste it if it is missing.</p>
+<form method="post" action="{{ url_for('web.admin_whatsapp_another') }}" style="margin-top:10px;display:flex;gap:8px"><input type="hidden" name="csrf" value="{{ csrf }}">
+<button class="btn alt sm" name="a" value="caption">✍️ Another caption</button> <button class="btn alt sm" name="a" value="product">🔀 Another product</button></form></div>{% endif %}
+<div class="card" style="padding:14px"><b>Reminders</b>
+<form method="post" action="{{ url_for('web.admin_whatsapp_settings') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if on }}> Remind me to post in the group</label>
+{% for i in range(4) %}<label class="l">Time {{ i + 1 }}{{ '' if i == 0 else ' (optional)' }} (Nigeria time)</label><input type="time" name="t{{ i }}" value="{{ tms[i] if i < tms|length else '' }}" {{ 'required' if i == 0 }}>{% endfor %}
+<p class="mut small">At each time you get a notification with a different product. Tap it to open this page. WhatsApp does not allow any app to send into a group by itself, so the last tap on Send is yours.</p>
+<p><button class="btn gold sm">Save</button></p></form></div>
+<script>
+(function(){var urls={{ urls|tojson }};var files={};var sel={0:true};var msg=document.getElementById('msg');var go=document.getElementById('go');if(!go)return;
+function load(i){if(files[i]||!urls[i])return Promise.resolve(files[i]);return fetch(urls[i],{credentials:'same-origin'}).then(function(r){if(!r.ok)throw 0;return r.blob()}).then(function(b){files[i]=new File([b],'ad-fashion-'+(i+1)+'.jpg',{type:'image/jpeg'});return files[i]})}
+load(0).catch(function(){});
+document.querySelectorAll('.th').forEach(function(t){t.onclick=function(){var i=+t.dataset.i;document.getElementById('pv').src=urls[i];if(sel[i]&&Object.keys(sel).length>1){delete sel[i];t.style.borderColor='transparent'}else{sel[i]=true;t.style.borderColor='#d4af37'}load(i).catch(function(){})}});
+function copy(txt){try{if(navigator.clipboard)navigator.clipboard.writeText(txt)}catch(e){}}
+function save(list){list.forEach(function(f){var a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;document.body.appendChild(a);a.click();a.remove()});msg.textContent='Your phone cannot open the share menu here, so the picture was saved and the caption copied. Open WhatsApp and send them from your gallery.'}
+go.onclick=function(){var idx=Object.keys(sel).map(Number).sort();var need=idx.filter(function(i){return !files[i]});
+if(need.length){msg.textContent='Preparing the pictures, tap again in a second.';Promise.all(need.map(load)).then(function(){msg.textContent='Ready: tap Send again.'}).catch(function(){msg.textContent='Could not prepare a picture. Try again.'});return}
+var list=idx.map(function(i){return files[i]});var text=document.getElementById('cap').value;copy(text);
+var ok=false;try{ok=navigator.canShare&&navigator.canShare({files:list,text:text})}catch(e){}
+if(!ok)return save(list);
+navigator.share({files:list,text:text}).then(function(){msg.textContent='Sent to the share menu. Choose the group in WhatsApp.'},function(e){if(e&&e.name==='AbortError')return;if(e&&e.name==='NotAllowedError'){msg.textContent='Tap the button once more.'}else save(list)})}
+})();
+</script>""", p=p, cap=cap, urls=urls, on=setting("wa_on", "0") == "1", tms=_wa_times())
+
+
+@bp.post("/admin/whatsapp/another")
+@admin_required
+def admin_whatsapp_another():
+    if request.form.get("a") == "product":
+        wa_current(new_product=True)
+    else:
+        wa_current(new_caption=True)
+    return redirect(url_for("web.admin_whatsapp"))
+
+
+@bp.post("/admin/whatsapp/settings")
+@admin_required
+def admin_whatsapp_settings():
+    f = request.form
+    tms = []
+    for i in range(4):
+        t = (f.get(f"t{i}", "") or "").strip()
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) and t not in tms:
+            tms.append(t)
+    tms = sorted(tms) or ["10:00"]
+    set_setting("wa_on", "1" if f.get("on") else "0")
+    set_setting("wa_times", ",".join(tms))
+    set_setting("wa_sent", "")                                                # a changed time can still fire today
+    flash("Saved. " + (f"You will be reminded at {', '.join(tms)}." if f.get("on") else "The reminder is off."))
+    return redirect(url_for("web.admin_whatsapp"))
+
+
+
 # ================================================================== offline mode: the whole shop saved on the customer's phone
 _OFF_CACHE = {"t": 0.0, "data": None}
 
@@ -8713,7 +8888,7 @@ def _pw_fingerprint():
     """Changes whenever something the posting host needs changed (products, pictures, prices, settings, logins)."""
     d = db()
     cfg = [(k, v) for k, v in d.execute("SELECT key,value FROM settings ORDER BY key").fetchall()
-           if not PW_STATE_RE.match(k) and not _is_host_key(k) and k != "auto_beat"]
+           if not PW_STATE_RE.match(k) and not _is_host_key(k) and k != "auto_beat" and not k.startswith("wa_")]
     parts = [cfg]
     for t in ("products", "product_photos", "color_options", "product_fabric_prices", "packages", "package_items", "custom_fabrics", "fabric_names"):
         try:
