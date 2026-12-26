@@ -8615,6 +8615,8 @@ def _vault_table():
         db().execute("ALTER TABLE tg_vault ADD COLUMN sig_c TEXT DEFAULT ''")
     if "cap_ids" not in have:
         db().execute("ALTER TABLE tg_vault ADD COLUMN cap_ids TEXT DEFAULT '[]'")
+    if "tname" not in have:
+        db().execute("ALTER TABLE tg_vault ADD COLUMN tname TEXT DEFAULT ''")
     db().commit()
 
 
@@ -8793,15 +8795,16 @@ def vault_sync_one(chat, p, row):
     if not thread:
         thread, fresh = _v_new_topic(chat, p), True
     elif row["sig_i"] != si:
-        try:
-            _vcall("editForumTopic", chat_id=chat, message_thread_id=thread, name=_v_topic_name(p))
-        except RuntimeError as e:
-            m = str(e).lower()
-            if "not found" in m or "thread" in m and "invalid" in m:
-                thread, fresh, info_id, media = _v_new_topic(chat, p), True, 0, []
-                row = None
-            elif "not modified" not in m:
-                raise
+        if (row["tname"] or "") != _v_topic_name(p):               # rename only when the name really changed
+            try:
+                _vcall("editForumTopic", chat_id=chat, message_thread_id=thread, name=_v_topic_name(p))
+            except RuntimeError as e:
+                m = str(e).lower().replace("_", " ")
+                if "not found" in m or "thread" in m and "invalid" in m:
+                    thread, fresh, info_id, media = _v_new_topic(chat, p), True, 0, []
+                    row = None
+                elif "not modified" not in m:                       # Telegram says the name is already that: fine
+                    raise
         if (not p["active"]) != (row is not None and row["state"] == "closed"):
             try:
                 _vcall("closeForumTopic" if not p["active"] else "reopenForumTopic", chat_id=chat, message_thread_id=thread)
@@ -8822,15 +8825,15 @@ def vault_sync_one(chat, p, row):
                 _vcall("editMessageText", chat_id=chat, message_id=info_id, text=text)
                 done = True
             except RuntimeError as e:
-                if "not modified" in str(e).lower():
+                if "not modified" in str(e).lower().replace("_", " "):
                     done = True
         if not done:
             info_id = _vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=text)["message_id"]
     caps = _v_sync_caps(chat, thread, p, row, fresh, sc)
-    d.execute("""INSERT INTO tg_vault(product_id,name,thread_id,sig_i,sig_p,sig_c,info_id,media_ids,cap_ids,state,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+    d.execute("""INSERT INTO tg_vault(product_id,name,thread_id,sig_i,sig_p,sig_c,info_id,media_ids,cap_ids,state,updated,tname) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(product_id) DO UPDATE SET name=excluded.name,thread_id=excluded.thread_id,sig_i=excluded.sig_i,sig_p=excluded.sig_p,
-                 sig_c=excluded.sig_c,info_id=excluded.info_id,media_ids=excluded.media_ids,cap_ids=excluded.cap_ids,state=excluded.state,updated=excluded.updated""",
-              (pid, p["name"], thread, si, sp, sc, info_id, json.dumps(media), json.dumps(caps), "ok" if p["active"] else "closed", datetime.now(LAGOS).strftime("%Y-%m-%d %H:%M")))
+                 sig_c=excluded.sig_c,info_id=excluded.info_id,media_ids=excluded.media_ids,cap_ids=excluded.cap_ids,state=excluded.state,updated=excluded.updated,tname=excluded.tname""",
+              (pid, p["name"], thread, si, sp, sc, info_id, json.dumps(media), json.dumps(caps), "ok" if p["active"] else "closed", datetime.now(LAGOS).strftime("%Y-%m-%d %H:%M"), _v_topic_name(p)))
     d.commit()
 
 
