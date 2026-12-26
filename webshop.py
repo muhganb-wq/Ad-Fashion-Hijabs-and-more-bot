@@ -1364,18 +1364,23 @@ document.getElementById('instx').onclick=function(){document.getElementById('ins
 function prep(b){if(b._files)return Promise.resolve(b._files);if(b._p)return b._p;
 var urls=[b.getAttribute('data-card')].concat((b.getAttribute('data-more')||'').split(',').filter(Boolean));
 b._p=Promise.all(urls.map(function(u,i){return fetch(u,{credentials:'same-origin'}).then(function(r){if(!r.ok)throw 0;return r.blob()}).then(function(bl){return new File([bl],'product'+(i+1)+'.jpg',{type:'image/jpeg'})}).catch(function(){return i==0?Promise.reject():null})})).then(function(fs){fs=fs.filter(Boolean);if(!fs.length)throw 0;b._files=fs;return fs}).catch(function(e){b._p=null;throw e});return b._p}
-function shareCard(b){var text=b.getAttribute('data-text')||'';if(!b._old)b._old=b.innerHTML;
+function capGet(b){var u=b.getAttribute('data-cap');if(!u)return Promise.resolve(b.getAttribute('data-text')||'');
+if(b._cap)return Promise.resolve(b._cap);if(b._cp)return b._cp;
+b._cp=fetch(u+(u.indexOf('?')<0?'?':'&')+'t='+Date.now(),{credentials:'same-origin'}).then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(j){b._cap=j.text;b._cp=null;return b._cap}).catch(function(){b._cp=null;return b.getAttribute('data-text')||''});return b._cp}
+function shareCard(b){var hasCap=!!b.getAttribute('data-cap');function text(){return b._cap||b.getAttribute('data-text')||''}if(!b._old)b._old=b.innerHTML;
 function reset(){b.disabled=false;b.innerHTML=b._old}
-function fallback(){reset();window.location.href='https://wa.me/?text='+encodeURIComponent(text)}
-function save(fs){fs.forEach(function(f,i){setTimeout(function(){var a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;document.body.appendChild(a);a.click();a.remove()},i*350)});setTimeout(fallback,400+fs.length*350)}
+function fallback(){reset();window.location.href='https://wa.me/?text='+encodeURIComponent(text())}
+function save(fs){try{navigator.clipboard&&navigator.clipboard.writeText(text())}catch(e){}fs.forEach(function(f,i){setTimeout(function(){var a=document.createElement('a');a.href=URL.createObjectURL(f);a.download=f.name;document.body.appendChild(a);a.click();a.remove()},i*350)});setTimeout(fallback,400+fs.length*350)}
+function done(){if(hasCap){b._cap=null;capGet(b)}reset()}
 function go(fs){var d=null;try{if(navigator.canShare&&navigator.canShare({files:fs}))d=fs;else if(navigator.canShare&&navigator.canShare({files:[fs[0]]}))d=[fs[0]]}catch(e){}
 if(!d)return save(fs);
-var p;try{p=navigator.share({files:d,text:text})}catch(e){p=Promise.reject(e)}
-p.then(reset,function(e){if(e&&e.name==='AbortError')reset();else if(e&&e.name==='NotAllowedError'){b.disabled=false;b.innerHTML='\u2705 Ready: tap to share'}else fallback()})}
-if(b._files)return go(b._files);
+var t=text();try{navigator.clipboard&&navigator.clipboard.writeText(t)}catch(e){}
+var p;try{p=navigator.share({files:d,text:t})}catch(e){p=Promise.reject(e)}
+p.then(done,function(e){if(e&&e.name==='AbortError')reset();else if(e&&e.name==='NotAllowedError'){b.disabled=false;b.innerHTML='\u2705 Ready: tap to share'}else fallback()})}
+if(b._files&&(b._cap||!hasCap))return go(b._files);
 b.disabled=true;b.innerHTML='Preparing\u2026';
-prep(b).then(go).catch(fallback)}
-setTimeout(function(){document.querySelectorAll('[data-pre="1"]').forEach(function(b){prep(b).catch(function(){})})},1500);
+Promise.all([prep(b),capGet(b)]).then(function(r){go(r[0])}).catch(fallback)}
+setTimeout(function(){document.querySelectorAll('[data-pre="1"]').forEach(function(b){prep(b).catch(function(){});if(b.getAttribute('data-cap'))capGet(b)})},1500);
 </script></body></html>"""
 
 PCARD = """{% macro pcard(p) %}<a class="card pc" href="{{ url_for('web.product', pid=p['id']) }}">{% if p['sold_out'] %}<span class="nb" style="background:#b3261e;color:#fff">SOLD OUT</span>{% elif is_back(p) %}<span class="nb" style="background:#1f7a3d;color:#fff">BACK IN STOCK</span>{% elif p['is_new'] %}<span class="nb">NEW</span>{% endif %}
@@ -2083,7 +2088,7 @@ def product(pid):
 {% if by_unit %}<p class="mut small" style="margin:.4em 0 0">You can use decimals, for example 2.5.</p>{% endif %}
 {% if p['sold_out'] %}<p class="tag bad" style="display:block;margin-top:14px;padding:10px;text-align:center"><b>Sold out for now</b> — save it and we will tell you when it is back in stock.</p>{% endif %}
 <div class="row" style="margin-top:18px">{% if p['sold_out'] %}<button class="btn grow" type="button" disabled style="opacity:.5">Sold out</button>{% else %}<button class="btn gold grow">{{ icon('cart') }} Add to cart</button>{% endif %}
-<button type="button" class="btn wa" data-card="{{ url_for('web.product_card', pid=p['id']) }}" data-more="{{ share_more(p['id']) }}" data-pre="{{ 1 if is_admin else 0 }}" data-text="{{ share_msg }}" onclick="shareCard(this)">Share</button></div></form>
+<button type="button" class="btn wa" data-card="{{ url_for('web.product_card', pid=p['id']) }}" data-more="{{ share_more(p['id']) }}" data-pre="{{ 1 if is_admin else 0 }}" data-text="{{ share_msg }}" data-cap="{{ url_for('web.admin_wa_caption', pid=p['id']) if is_admin else '' }}" onclick="shareCard(this)">Share</button></div></form>
 <form method="post" action="{{ url_for('web.wish', pid=p['id']) }}" style="margin-top:10px"><input type="hidden" name="csrf" value="{{ csrf }}">
 <button class="btn alt sm">{{ icon('heart') }} {{ 'Saved to wishlist' if wished else 'Save for later' }}</button></form>
 </div></div>
@@ -4798,7 +4803,7 @@ def admin_share():
 {% if p['photo_file_id'] %}<img src="{{ url_for('web.img', fid=p['photo_file_id']) }}" alt="" style="width:64px;height:64px;object-fit:cover;border-radius:10px;flex:none">{% endif %}
 <div class="grow" style="min-width:0"><b>{{ p['name'] }}</b>{% if p['sold_out'] %} <span class="tag bad">Sold out</span>{% endif %}<div class="small mut">{{ display_price(p) }}</div>
 {% if p['last_post'] %}<div class="small" style="color:#2a8a4a">✓ Posted {{ p['last_post'][:10] }}</div>{% endif %}</div><span class="btn alt sm">Share ›</span></a>
-<button type="button" class="btn wa sm" title="WhatsApp / Status with picture" data-card="{{ url_for('web.product_card', pid=p['id']) }}" data-more="{{ share_more(p['id']) }}" data-text="{{ share_text(p) }}" onclick="shareCard(this)">🟢</button>
+<button type="button" class="btn wa sm" title="WhatsApp / Status with picture" data-card="{{ url_for('web.product_card', pid=p['id']) }}" data-more="{{ share_more(p['id']) }}" data-text="{{ share_text(p) }}" data-cap="{{ url_for('web.admin_wa_caption', pid=p['id']) }}" onclick="shareCard(this)">🟢</button>
 <a class="btn gold sm" href="{{ url_for('web.admin_share_reel', pid=p['id']) }}" title="Post as a Reel">🎬</a></div>{% endfor %}
 {% if recent %}<h3 style="margin-top:18px">Recent posts</h3>{% for r in recent %}<div class="small" style="margin-bottom:4px">
 {{ '✅' if r['status']=='ok' else '❌' }} {{ r['platform']|title }}{% if r['auto'] %} 🤖{% endif %} · {{ r['name'] or r['product_id'] }} · {{ r['created_at'][:16] }}{% if r['error'] %}<div class="mut">{{ r['error'] }}</div>{% endif %}</div>{% endfor %}{% endif %}""",
@@ -4840,7 +4845,7 @@ def admin_share_product(pid):
 {% if last %}<div class="small" style="color:#b26a00">Already posted on {{ last[:10] }}</div>{% endif %}</div></div></div>
 <div class="card" style="padding:12px;margin-top:10px"><b>🟢 WhatsApp</b>
 <p class="mut small" style="margin:4px 0 8px">Sends the picture with the name and prices. In the list that opens choose a chat, a group, or <b>My status</b>.</p>
-<button type="button" class="btn wa sm" data-card="{{ url_for('web.product_card', pid=p['id']) }}" data-more="{{ share_more(p['id']) }}" data-text="{{ wa_text }}" onclick="shareCard(this)">Share picture on WhatsApp / Status</button></div>
+<button type="button" class="btn wa sm" data-card="{{ url_for('web.product_card', pid=p['id']) }}" data-more="{{ share_more(p['id']) }}" data-text="{{ wa_text }}" data-cap="{{ url_for('web.admin_wa_caption', pid=p['id']) }}" onclick="shareCard(this)">Share picture on WhatsApp / Status</button></div>
 <form method="post" class="card" style="padding:14px;margin-top:10px"><input type="hidden" name="csrf" value="{{ csrf }}">
 {% if photos %}<label class="l">Photos to post ({{ photos|length }}){% if photos|length > 1 %} · they go out as one swipe post{% endif %}</label>
 <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px">{% for f in photos %}<label style="flex:none;position:relative;display:block">
@@ -8550,6 +8555,16 @@ if(!ok)return save(list);
 navigator.share({files:list,text:text}).then(function(){msg.textContent='Sent to the share menu. Choose the group in WhatsApp.'},function(e){if(e&&e.name==='AbortError')return;if(e&&e.name==='NotAllowedError'){msg.textContent='Tap the button once more.'}else save(list)})}
 })();
 </script>""", p=p, cap=cap, urls=urls, on=setting("wa_on", "0") == "1", tms=_wa_times())
+
+
+@bp.get("/admin/wa/caption/<pid>")
+@admin_required
+def admin_wa_caption(pid):
+    """A brand-new caption (never used before, no link) for the WhatsApp share buttons."""
+    p = db().execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        abort(404)
+    return Response(json.dumps({"text": wa_new_caption(p)}), mimetype="application/json", headers={"Cache-Control": "no-store"})
 
 
 @bp.post("/admin/whatsapp/another")
