@@ -3982,7 +3982,7 @@ def _build(p, platform, shuffle=0):
     oi, ei = rnd.randrange(len(openers)), rnd.randrange(len(enders))
     lines = [openers[oi].replace("{name}", p["name"])]
     desc = re.sub(r"\s+", " ", (p["description"] or "").strip())
-    if desc:
+    if desc and platform != "wa":                           # the WhatsApp group caption: name, prices, number only
         lines.append(desc[:140].rstrip() + ("…" if len(desc) > 140 else ""))
     fp = fabric_prices(p["id"])
     if fp:
@@ -4598,6 +4598,7 @@ def auto_tick(flask_app, now=None, sync=None):
                 poster_tick(flask_app)                                     # wake the posting host and take back what it posted
                 wa_tick(flask_app, now)                                    # reminder to send a product to the WhatsApp group
                 vault_tick(flask_app)                                      # keep every product in its Telegram topic
+                vault_remind_tick(flask_app, now)                          # daily 'product for today' message in General
             if not delegated:
                 insights_tick(flask_app)                                   # measure yesterday's posts (own thread, every 20 minutes)
                 snap_tick(flask_app, now)                                  # daily Snapchat reminder
@@ -8652,7 +8653,7 @@ def _v_photos(pid):
 
 def _v_info(p):
     pid = p["id"]
-    lines = [f"🛍️ {p['name']}", f"🆔 Product ID: {pid}"]
+    lines = [f"🛍️ {p['name']}"]
     cat = cats().get(p["category"], p["category"])
     if cat:
         lines.append(f"📂 {clean_label(cat)}")
@@ -8664,10 +8665,8 @@ def _v_info(p):
         lines.append(f"💰 {money(p['price'])}")
     else:
         lines.append("💰 Price on request")
-    if (p["description"] or "").strip():
-        lines += ["", "📝 " + p["description"].strip()]
     if (p["variety"] or "").strip():
-        lines.append("🎨 " + p["variety"].strip())
+        lines += ["", "🎨 " + p["variety"].strip()]
     if (p["features"] or "").strip():
         lines.append("✨ " + p["features"].strip())
     lines += ["", "🚫 SOLD OUT" if p["sold_out"] else "✅ Available" if p["active"] else "🗑 No longer in the shop"]
@@ -8693,24 +8692,28 @@ def _v_sigs(p):
     si = hashlib.sha1(json.dumps([_v_info(p), _v_topic_name(p), int(p["active"] or 0)], ensure_ascii=False).encode()).hexdigest()[:16]
     sp = hashlib.sha1(json.dumps([_v_photos(p["id"]), p["video_file_id"] or ""], ensure_ascii=False).encode()).hexdigest()[:16]
     n = _v_ncaps()                                                  # captions depend on name, prices, description, discount, number
-    sc = "off" if not n else hashlib.sha1(f"{n}|{_build(p, 'wa', 0)[0]}".encode()).hexdigest()[:16]
+    sc = "off" if not n else hashlib.sha1(f"{n}|btn1|{_build(p, 'wa', 0)[0]}".encode()).hexdigest()[:16]
     return si, sp, sc
 
 
 def _v_cap_texts(p, n):
-    """Ready captions for the WhatsApp group, packed into as few messages as possible. Each caption sits in its own
-    tap-to-copy box. Every caption is new (none used before in the app) and has no link."""
+    """Ready captions for the WhatsApp group, packed into as few messages as possible: [(text, buttons)].
+    Each caption sits in its own tap-to-copy box and has a button that opens WhatsApp with it typed in.
+    Every caption is new (none used before in the app) and has no link."""
     import html as _h
     caps = [wa_new_caption(p) for _ in range(n)]
-    texts, cur = [], "📋 <b>Captions for the WhatsApp group</b> · tap a box to copy it\n"
+    out, cur, btns = [], "📋 <b>Captions for the WhatsApp group</b> · tap a box to copy it, or tap its button to open WhatsApp with it\n", []
     for i, c in enumerate(caps, 1):
         block = f"\n<b>Caption {i}</b>\n<pre>{_h.escape(c)}</pre>"
-        if len(cur) + len(block) > 3800 and cur.strip():
-            texts.append(cur)
-            cur = ""
+        if len(cur) + len(block) > 3800 and btns:
+            out.append((cur, btns))
+            cur, btns = "", []
         cur += block
-    texts.append(cur)
-    return texts
+        url = "https://wa.me/?text=" + urllib.parse.quote(c)
+        if len(url) <= 2000:                                    # Telegram refuses longer button links
+            btns.append([{"text": f"📲 Share caption {i} on WhatsApp", "url": url}])
+    out.append((cur, btns))
+    return out
 
 
 def _v_sync_caps(chat, thread, p, row, fresh, sc):
@@ -8727,15 +8730,16 @@ def _v_sync_caps(chat, thread, p, row, fresh, sc):
     if not fresh and row and row["sig_c"] == sc and ids:
         return ids
     out = []
-    for i, text in enumerate(_v_cap_texts(p, n)):
+    for i, (text, btns) in enumerate(_v_cap_texts(p, n)):
+        kb = {"inline_keyboard": btns} if btns else None
         if i < len(ids):
             try:
-                _vcall("editMessageText", chat_id=chat, message_id=ids[i], text=text, parse_mode="HTML")
+                _vcall("editMessageText", chat_id=chat, message_id=ids[i], text=text, parse_mode="HTML", reply_markup=kb)
                 out.append(ids[i])
                 continue
             except RuntimeError:
                 pass                                              # message gone: send a fresh one
-        out.append(_vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=text, parse_mode="HTML")["message_id"])
+        out.append(_vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=text, parse_mode="HTML", reply_markup=kb)["message_id"])
     for mid in ids[len(out):]:                                    # fewer messages than before
         try:
             _vcall("deleteMessage", chat_id=chat, message_id=mid)
@@ -8943,6 +8947,90 @@ def _v_resolve(target):
     return cid, ""
 
 
+# ---- daily message in the group's General topic: today's product, with a button that opens its topic
+VAULT_REM_LATE_HOURS = 3
+
+
+def _v_rem_times():
+    out = []
+    for t in (setting("tgv_rem_times", "09:00") or "").split(","):
+        t = t.strip()
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) and t not in out:
+            out.append(t)
+    return out[:3]
+
+
+def _v_topic_url(chat, thread):
+    c = str(chat)
+    return f"https://t.me/c/{c[4:] if c.startswith('-100') else c.lstrip('-')}/{int(thread)}"
+
+
+def vault_remind(flask_app, pid=None):
+    """Send 'product for today' into the General topic. Runs in its own thread."""
+    def run():
+        try:
+            with flask_app.app_context():
+                chat = setting("tgv_chat", "")
+                if not chat:
+                    return
+                _vault_table()
+                p, _cap = wa_current(new_product=True) if not pid else (db().execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone(), "")
+                if not p:
+                    return
+                row = db().execute("SELECT thread_id FROM tg_vault WHERE product_id=?", (p["id"],)).fetchone()
+                pr = fabric_prices(p["id"])
+                price = (", ".join(money(v) for v in list(pr.values())[:3]) if pr else (money(p["price"]) if p["price"] else ""))
+                text = f"🛍️ Product for today: {p['name']}" + (f"\n💰 {price}" if price else "") + \
+                       "\n\n" + ("Tap the button to open it, then share its pictures and a caption to the WhatsApp group." if row and row["thread_id"]
+                                  else "It is not in the Telegram vault yet. Open the app's WhatsApp group page to share it.")
+                kb = {"inline_keyboard": [[{"text": "🛍️ Open today's product", "url": _v_topic_url(chat, row["thread_id"])}]]} if row and row["thread_id"] else None
+                _vcall("sendMessage", chat_id=chat, text=text, reply_markup=kb)          # no topic given = the General topic
+        except Exception as e:
+            try:
+                with flask_app.app_context():
+                    set_setting("tgv_err", "Reminder: " + str(e)[:150])
+            except Exception:
+                pass
+    threading.Thread(target=run, daemon=True, name="vault-remind").start()
+
+
+def vault_remind_tick(flask_app, now=None):
+    try:
+        if not setting("tgv_chat", "") or setting("tgv_rem_on", "1") != "1":
+            return
+        now = now or datetime.now(LAGOS)
+        day = now.strftime("%Y-%m-%d")
+        try:
+            sent = json.loads(setting("tgv_rem_sent", "{}") or "{}")
+        except ValueError:
+            sent = {}
+        if sent.get("day") != day:
+            sent = {"day": day, "t": []}
+        for tm in _v_rem_times():
+            hh, mm = tm.split(":")
+            due = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+            if now < due or (now - due).total_seconds() > VAULT_REM_LATE_HOURS * 3600 or tm in sent["t"]:
+                continue
+            sent["t"].append(tm)
+            set_setting("tgv_rem_sent", json.dumps(sent))
+            vault_remind(flask_app)
+            break
+    except Exception:
+        pass
+
+
+@bp.post("/admin/vault/remind")
+@admin_required
+def admin_vault_remind():
+    if not setting("tgv_chat", ""):
+        flash("Connect the group first.")
+    else:
+        vault_remind(current_app._get_current_object())
+        flash("Sent a product reminder to the General topic. Open your group to see it.")
+    return redirect(url_for("web.admin_vault"))
+
+
+
 @bp.get("/admin/vault")
 @admin_required
 def admin_vault():
@@ -8962,8 +9050,11 @@ def admin_vault():
 <form method="post" action="{{ url_for('web.admin_vault_now') }}" style="margin-bottom:8px"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn gold sm">📤 Send all now</button></form>
 <form method="post" action="{{ url_for('web.admin_vault_settings') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if on }}> Keep it updated by itself (new, changed, sold out, restocked, removed)</label>
+<label class="l"><input type="checkbox" name="rem_on" value="1" {{ 'checked' if rem_on }}> Send "Product for today" to the General topic, with a button that opens that product</label>
+{% for i in range(3) %}<label class="l">Time {{ i + 1 }}{{ '' if i == 0 else ' (optional)' }} (Nigeria time)</label><input type="time" name="r{{ i }}" value="{{ rtms[i] if i < rtms|length else '' }}">{% endfor %}
 <label class="l">Ready captions in each topic (for the WhatsApp group, new, no link; 0 = none)</label><input type="number" name="caps" min="0" max="10" value="{{ ncaps }}" style="width:90px">
 <p><button class="btn alt sm">Save</button></p></form>
+<form method="post" action="{{ url_for('web.admin_vault_remind') }}" style="margin:6px 0"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn alt sm">🔔 Send today's product to General now</button></form>
 <p class="small mut">The first send takes a while: Telegram allows about 20 messages a minute in a group, so a big shop needs time. It continues in the background and picks up where it stopped.</p>
 {% else %}<p class="mut small" style="margin:6px 0">Not connected yet.</p>{% endif %}</div>
 <div class="card" style="padding:14px"><b>{{ 'Change group' if chat else 'Connect your group' }}</b>
@@ -8974,7 +9065,7 @@ def admin_vault():
 <li>Type that name below and tap Connect. After it says connected you can set the group back to <b>Private</b>.</li></ol>
 <form method="post" action="{{ url_for('web.admin_vault_connect') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <input name="target" placeholder="@groupname" required style="width:100%"><p><button class="btn gold sm">Connect</button></p></form></div>""",
-                      chat=chat, prog=prog, busy=setting("tgv_busy", ""), last=setting("tgv_last", ""), err=setting("tgv_err", ""), on=setting("tgv_on", "1") == "1", ncaps=_v_ncaps())
+                      chat=chat, prog=prog, busy=setting("tgv_busy", ""), last=setting("tgv_last", ""), err=setting("tgv_err", ""), on=setting("tgv_on", "1") == "1", ncaps=_v_ncaps(), rem_on=setting("tgv_rem_on", "1") == "1", rtms=_v_rem_times())
 
 
 @bp.post("/admin/vault/connect")
@@ -9013,6 +9104,14 @@ def admin_vault_settings():
         set_setting("tgv_caps", str(max(0, min(10, int(request.form.get("caps", "5"))))))
     except ValueError:
         pass
+    set_setting("tgv_rem_on", "1" if request.form.get("rem_on") else "0")
+    tms = []
+    for i in range(3):
+        t = (request.form.get(f"r{i}", "") or "").strip()
+        if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) and t not in tms:
+            tms.append(t)
+    set_setting("tgv_rem_times", ",".join(sorted(tms) or ["09:00"]))
+    set_setting("tgv_rem_sent", "")
     flash("Saved.")
     return redirect(url_for("web.admin_vault"))
 
