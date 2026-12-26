@@ -4597,6 +4597,7 @@ def auto_tick(flask_app, now=None, sync=None):
                 backup_tick(flask_app)                                     # automatic backup to email / Telegram when due
                 poster_tick(flask_app)                                     # wake the posting host and take back what it posted
                 wa_tick(flask_app, now)                                    # reminder to send a product to the WhatsApp group
+                vault_tick(flask_app)                                      # keep every product in its Telegram topic
             if not delegated:
                 insights_tick(flask_app)                                   # measure yesterday's posts (own thread, every 20 minutes)
                 snap_tick(flask_app, now)                                  # daily Snapchat reminder
@@ -4761,6 +4762,9 @@ def admin_share():
 <div class="card" style="padding:14px;margin-bottom:12px"><b>📡 Posting host</b>
 <p class="small mut" style="margin:6px 0">Let a second free host do all the posting so Railway only runs the shop.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_poster') }}">📡 Open posting host</a></div></div>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>📦 Telegram product vault</b>
+<p class="small mut" style="margin:6px 0">Every product in its own topic (folder) in a Telegram group, so you can reach them even when the app is offline.</p>
+<div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_vault') }}">📦 Open vault</a></div></div>
 <div class="card" style="padding:14px;margin-bottom:12px"><b>💬 WhatsApp group</b>
 <p class="small mut" style="margin:6px 0">A product with its own new caption (no link) to send to the shop group in two taps, with reminders.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_whatsapp') }}">💬 Open WhatsApp group</a></div></div>
@@ -8595,6 +8599,358 @@ def admin_whatsapp_settings():
 
 
 
+# ================================================================== Telegram product vault: every product in its own topic ("folder") of a Telegram group
+VAULT_GAP = 3.3            # seconds between Telegram calls (a group allows about 20 messages a minute)
+VAULT_CHECK_EVERY = 180    # how often the clock looks for new or changed products
+_VAULT = {"run": False}
+
+
+def _vault_table():
+    db().execute("""CREATE TABLE IF NOT EXISTS tg_vault(
+        product_id TEXT PRIMARY KEY, name TEXT DEFAULT '', thread_id INTEGER DEFAULT 0, sig_i TEXT DEFAULT '', sig_p TEXT DEFAULT '',
+        info_id INTEGER DEFAULT 0, media_ids TEXT DEFAULT '[]', state TEXT DEFAULT '', updated TEXT DEFAULT '')""")
+    db().commit()
+
+
+def _vcall(method, **data):
+    """One Telegram call, slowed to the group's limit, waiting when Telegram says wait. Raises RuntimeError(description)."""
+    body = {k: (json.dumps(v) if isinstance(v, (list, dict)) else v) for k, v in data.items() if v is not None}
+    for _ in range(5):
+        try:
+            r = _api(method, body, timeout=40)
+            time.sleep(VAULT_GAP)
+            return r.get("result")
+        except urllib.error.HTTPError as e:
+            try:
+                j = json.loads(e.read() or b"{}")
+            except ValueError:
+                j = {}
+            ra = (j.get("parameters") or {}).get("retry_after")
+            if e.code == 429 and ra:
+                time.sleep(min(int(ra) + 1, 70))
+                continue
+            raise RuntimeError(j.get("description") or f"Telegram error {e.code}")
+    raise RuntimeError("Telegram kept asking to wait")
+
+
+def _v_clip(t, n):
+    t = (t or "").strip()
+    return t if len(t) <= n else t[:n - 1].rstrip() + "…"
+
+
+def _v_photos(pid):
+    out = []
+    for x in product_photos(pid):
+        out.append({"fid": x["file_id"], "label": (x["label"] or "").strip(), "so": int(x["sold_out"] or 0)})
+    return out
+
+
+def _v_info(p):
+    pid = p["id"]
+    lines = [f"🛍️ {p['name']}", f"🆔 Product ID: {pid}"]
+    cat = cats().get(p["category"], p["category"])
+    if cat:
+        lines.append(f"📂 {clean_label(cat)}")
+    pr = fabric_prices(pid)
+    lines.append("")
+    if pr:
+        lines += [(f"• {money(v)} per {UNIT_WORD[k]}" if is_unit_key(k) else f"• {FABRIC_NAME[k]}: {money(v)}") for k, v in pr.items()]
+    elif p["price"]:
+        lines.append(f"💰 {money(p['price'])}")
+    else:
+        lines.append("💰 Price on request")
+    if (p["description"] or "").strip():
+        lines += ["", "📝 " + p["description"].strip()]
+    if (p["variety"] or "").strip():
+        lines.append("🎨 " + p["variety"].strip())
+    if (p["features"] or "").strip():
+        lines.append("✨ " + p["features"].strip())
+    lines += ["", "🚫 SOLD OUT" if p["sold_out"] else "✅ Available" if p["active"] else "🗑 No longer in the shop"]
+    wa = CFG.get("WHATSAPP", "")
+    if wa:
+        lines.append(f"📞 Order: {'+' if not str(wa).startswith('+') else ''}{wa}")
+    return _v_clip("\n".join(lines), 4000)
+
+
+def _v_topic_name(p):
+    prefix = "🗑 " if not p["active"] else ("🚫 " if p["sold_out"] else "")
+    return _v_clip(prefix + (p["name"] or p["id"]), 120)
+
+
+def _v_sigs(p):
+    si = hashlib.sha1(json.dumps([_v_info(p), _v_topic_name(p), int(p["active"] or 0)], ensure_ascii=False).encode()).hexdigest()[:16]
+    sp = hashlib.sha1(json.dumps([_v_photos(p["id"]), p["video_file_id"] or ""], ensure_ascii=False).encode()).hexdigest()[:16]
+    return si, sp
+
+
+def _v_send_album(chat, thread, p):
+    """Send every picture (and the video) of the product into its topic. Returns the message ids."""
+    items = [{"type": "photo", "media": x["fid"], "caption": _v_clip(((x["label"] + " · ") if x["label"] else "") + ("🚫 sold out" if x["so"] else ""), 1000).strip(" ·")}
+             for x in _v_photos(p["id"])]
+    if p["video_file_id"]:
+        items.append({"type": "video", "media": p["video_file_id"]})
+    ids = []
+    for i in range(0, len(items), 10):
+        chunk = items[i:i + 10]
+        try:
+            if len(chunk) == 1:
+                c = chunk[0]
+                m = _vcall("sendVideo" if c["type"] == "video" else "sendPhoto", chat_id=chat, message_thread_id=thread,
+                           **({"video": c["media"]} if c["type"] == "video" else {"photo": c["media"], "caption": c.get("caption") or None}))
+                ids.append(m["message_id"])
+            else:
+                for m in _vcall("sendMediaGroup", chat_id=chat, message_thread_id=thread, media=chunk) or []:
+                    ids.append(m["message_id"])
+        except RuntimeError:
+            for c in chunk:                                   # one bad picture must not hide the others
+                try:
+                    m = _vcall("sendVideo" if c["type"] == "video" else "sendPhoto", chat_id=chat, message_thread_id=thread,
+                               **({"video": c["media"]} if c["type"] == "video" else {"photo": c["media"], "caption": c.get("caption") or None}))
+                    ids.append(m["message_id"])
+                except RuntimeError:
+                    pass
+    return ids
+
+
+def _v_new_topic(chat, p):
+    return _vcall("createForumTopic", chat_id=chat, name=_v_topic_name(p))["message_thread_id"]
+
+
+def vault_sync_one(chat, p, row):
+    """Bring one product's topic up to date. Only what changed is touched."""
+    d = db()
+    si, sp = _v_sigs(p)
+    pid = p["id"]
+    thread = int(row["thread_id"]) if row else 0
+    info_id = int(row["info_id"]) if row else 0
+    media = json.loads(row["media_ids"] or "[]") if row else []
+    fresh = False
+    if not thread:
+        thread, fresh = _v_new_topic(chat, p), True
+    elif row["sig_i"] != si:
+        try:
+            _vcall("editForumTopic", chat_id=chat, message_thread_id=thread, name=_v_topic_name(p))
+        except RuntimeError as e:
+            m = str(e).lower()
+            if "not found" in m or "thread" in m and "invalid" in m:
+                thread, fresh, info_id, media = _v_new_topic(chat, p), True, 0, []
+                row = None
+            elif "not modified" not in m:
+                raise
+        if (not p["active"]) != (row is not None and row["state"] == "closed"):
+            try:
+                _vcall("closeForumTopic" if not p["active"] else "reopenForumTopic", chat_id=chat, message_thread_id=thread)
+            except RuntimeError:
+                pass                                            # already in that state
+    if fresh or not row or row["sig_p"] != sp:
+        for mid in media:                                       # old pictures out, current ones in
+            try:
+                _vcall("deleteMessage", chat_id=chat, message_id=mid)
+            except RuntimeError:
+                pass
+        media = _v_send_album(chat, thread, p)
+    if fresh or not row or row["sig_i"] != si or not info_id:
+        text = _v_info(p)
+        done = False
+        if info_id and not fresh:
+            try:
+                _vcall("editMessageText", chat_id=chat, message_id=info_id, text=text)
+                done = True
+            except RuntimeError as e:
+                if "not modified" in str(e).lower():
+                    done = True
+        if not done:
+            info_id = _vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=text)["message_id"]
+    d.execute("""INSERT INTO tg_vault(product_id,name,thread_id,sig_i,sig_p,info_id,media_ids,state,updated) VALUES(?,?,?,?,?,?,?,?,?)
+                 ON CONFLICT(product_id) DO UPDATE SET name=excluded.name,thread_id=excluded.thread_id,sig_i=excluded.sig_i,sig_p=excluded.sig_p,
+                 info_id=excluded.info_id,media_ids=excluded.media_ids,state=excluded.state,updated=excluded.updated""",
+              (pid, p["name"], thread, si, sp, info_id, json.dumps(media), "ok" if p["active"] else "closed", datetime.now(LAGOS).strftime("%Y-%m-%d %H:%M")))
+    d.commit()
+
+
+def vault_pending():
+    """Products whose topic is missing or out of date: list of (product row, vault row or None)."""
+    _vault_table()
+    rows = {r["product_id"]: r for r in db().execute("SELECT * FROM tg_vault").fetchall()}
+    out = []
+    for p in db().execute("SELECT * FROM products").fetchall():
+        r = rows.get(p["id"])
+        if not r and not p["active"]:
+            continue                                            # never sent and not in the shop: nothing to keep
+        si, sp = _v_sigs(p)
+        if not r or r["sig_i"] != si or r["sig_p"] != sp:
+            out.append((p, r))
+    return out
+
+
+def vault_gone():
+    """Vault rows whose product was deleted from the shop: mark their topic."""
+    ids = {x[0] for x in db().execute("SELECT id FROM products").fetchall()}
+    return [r for r in db().execute("SELECT * FROM tg_vault").fetchall() if r["product_id"] not in ids and r["state"] != "gone"]
+
+
+def vault_job(flask_app):
+    if _VAULT["run"]:
+        return
+    _VAULT["run"] = True
+    try:
+        with flask_app.app_context():
+            chat = setting("tgv_chat", "")
+            if not chat:
+                return
+            work = vault_pending()
+            gone = vault_gone()
+            total = len(work) + len(gone)
+            set_setting("tgv_busy", f"0/{total}" if total else "")
+            done, err = 0, ""
+            for p, r in work:
+                try:
+                    vault_sync_one(chat, p, r)
+                except Exception as e:
+                    err = f"{p['name']}: {str(e)[:160]}"
+                    if any(w in str(e).lower() for w in ("chat not found", "not enough rights", "kicked", "forbidden", "is not a forum", "bot was")):
+                        break                                   # a setup problem: stop and show it instead of failing 100 times
+                done += 1
+                set_setting("tgv_busy", f"{done}/{total}")
+            else:
+                for r in gone:
+                    try:
+                        _vcall("editForumTopic", chat_id=chat, message_thread_id=int(r["thread_id"]), name=_v_clip("🗑 Removed: " + (r["name"] or r["product_id"]), 120))
+                        _vcall("closeForumTopic", chat_id=chat, message_thread_id=int(r["thread_id"]))
+                    except Exception:
+                        pass
+                    db().execute("UPDATE tg_vault SET state='gone' WHERE product_id=?", (r["product_id"],))
+                    db().commit()
+            set_setting("tgv_busy", "")
+            set_setting("tgv_err", err)
+            if not err:
+                set_setting("tgv_last", datetime.now(LAGOS).strftime("%d %b %H:%M"))
+    except Exception as e:
+        try:
+            with flask_app.app_context():
+                set_setting("tgv_err", str(e)[:200]); set_setting("tgv_busy", "")
+        except Exception:
+            pass
+    finally:
+        _VAULT["run"] = False
+
+
+def vault_tick(flask_app):
+    """Clock: every few minutes look for new or changed products and send them (own thread, nothing waits for it)."""
+    try:
+        if not setting("tgv_chat", "") or setting("tgv_on", "1") != "1" or _VAULT["run"]:
+            return
+        now = int(time.time())
+        if now - int(setting("tgv_check", "0") or 0) < VAULT_CHECK_EVERY:
+            return
+        set_setting("tgv_check", str(now))
+        if vault_pending() or vault_gone():
+            threading.Thread(target=vault_job, args=(flask_app,), daemon=True, name="vault").start()
+    except Exception:
+        pass
+
+
+def _v_resolve(target):
+    """Group address typed by the admin -> (chat_id, problem text)."""
+    t = (target or "").strip()
+    t = re.sub(r"^https?://t\.me/", "", t).strip("/ ")
+    if re.fullmatch(r"-?\d{6,}", t):
+        cid = t if t.startswith("-") else "-100" + t
+    elif re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{4,}", t):
+        cid = "@" + t.lstrip("@")
+    else:
+        return None, "Type the group's @username (it must be public for a moment) or its number that starts with -100."
+    try:
+        info = _vcall("getChat", chat_id=cid)
+    except RuntimeError as e:
+        return None, f"Telegram could not find that group ({e}). The bot must already be inside it."
+    if info.get("type") != "supergroup" or not info.get("is_forum"):
+        return None, "That group does not have Topics switched on. Open the group, tap its name, Edit, and turn on Topics."
+    cid = info["id"]
+    try:
+        me = _vcall("getMe")
+        m = _vcall("getChatMember", chat_id=cid, user_id=me["id"])
+    except RuntimeError as e:
+        return None, f"Could not check the bot in that group ({e})."
+    if m.get("status") not in ("administrator", "creator"):
+        return None, "The bot is in the group but is not an admin yet. Make it an admin."
+    if m.get("status") == "administrator":
+        miss = [lab for k, lab in (("can_manage_topics", "Manage topics"), ("can_delete_messages", "Delete messages")) if not m.get(k)]
+        if miss:
+            return None, "The bot is admin but is missing the right: " + ", ".join(miss) + "."
+    return cid, ""
+
+
+@bp.get("/admin/vault")
+@admin_required
+def admin_vault():
+    chat = setting("tgv_chat", "")
+    prog = {"total": 0, "ok": 0, "pending": 0}
+    if chat:
+        _vault_table()
+        prog["total"] = db().execute("SELECT COUNT(*) FROM products WHERE active=1").fetchone()[0]
+        prog["pending"] = len([1 for p, r in vault_pending() if p["active"]])
+        prog["ok"] = max(prog["total"] - prog["pending"], 0)
+    return admin_page("Telegram vault", """<p><a href="{{ url_for('web.admin_share') }}">‹ Back</a></p><h2>📦 Telegram product vault</h2>
+<div class="card" style="padding:14px;margin-bottom:12px">
+<p style="margin:0 0 6px">Every product gets its own <b>topic</b> (like a folder) in a Telegram group: all its pictures, its prices, description and Product ID. If the app or Railway is ever offline, you can still open Telegram and find any product.</p>
+{% if chat %}<p style="margin:6px 0"><b>Connected.</b> In Telegram: <b>{{ prog.ok }}</b> of <b>{{ prog.total }}</b> products{% if busy %} · <b>sending {{ busy }}…</b>{% endif %}</p>
+{% if last %}<p class="small mut" style="margin:0 0 6px">Last full update: {{ last }}</p>{% endif %}
+{% if err %}<p class="small" style="color:#c0392b;margin:0 0 6px">Problem: {{ err }}</p>{% endif %}
+<form method="post" action="{{ url_for('web.admin_vault_now') }}" style="margin-bottom:8px"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn gold sm">📤 Send all now</button></form>
+<form method="post" action="{{ url_for('web.admin_vault_settings') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if on }}> Keep it updated by itself (new, changed, sold out, restocked, removed)</label>
+<p><button class="btn alt sm">Save</button></p></form>
+<p class="small mut">The first send takes a while: Telegram allows about 20 messages a minute in a group, so a big shop needs time. It continues in the background and picks up where it stopped.</p>
+{% else %}<p class="mut small" style="margin:6px 0">Not connected yet.</p>{% endif %}</div>
+<div class="card" style="padding:14px"><b>{{ 'Change group' if chat else 'Connect your group' }}</b>
+<ol class="small" style="margin:8px 0 8px 18px;padding:0">
+<li>In Telegram create a <b>new group</b>, then open its name, tap <b>Edit</b> and turn on <b>Topics</b>.</li>
+<li>Add your shop bot to the group and make it an <b>admin</b> with the rights <b>Manage topics</b> and <b>Delete messages</b>.</li>
+<li>Make the group <b>Public</b> for a moment (Edit, Group type) and give it a name like @adfashionvault.</li>
+<li>Type that name below and tap Connect. After it says connected you can set the group back to <b>Private</b>.</li></ol>
+<form method="post" action="{{ url_for('web.admin_vault_connect') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<input name="target" placeholder="@groupname" required style="width:100%"><p><button class="btn gold sm">Connect</button></p></form></div>""",
+                      chat=chat, prog=prog, busy=setting("tgv_busy", ""), last=setting("tgv_last", ""), err=setting("tgv_err", ""), on=setting("tgv_on", "1") == "1")
+
+
+@bp.post("/admin/vault/connect")
+@admin_required
+def admin_vault_connect():
+    cid, problem = _v_resolve(request.form.get("target", ""))
+    if problem:
+        flash("❌ " + problem)
+        return redirect(url_for("web.admin_vault"))
+    set_setting("tgv_chat", str(cid))
+    set_setting("tgv_on", "1")
+    set_setting("tgv_check", "0")
+    set_setting("tgv_err", "")
+    flash("✅ Connected. Sending the products now. You can set the group back to Private.")
+    threading.Thread(target=vault_job, args=(current_app._get_current_object(),), daemon=True, name="vault").start()
+    return redirect(url_for("web.admin_vault"))
+
+
+@bp.post("/admin/vault/now")
+@admin_required
+def admin_vault_now():
+    if _VAULT["run"]:
+        flash("It is already sending. It will continue by itself.")
+    else:
+        set_setting("tgv_err", "")
+        threading.Thread(target=vault_job, args=(current_app._get_current_object(),), daemon=True, name="vault").start()
+        flash("Sending started in the background.")
+    return redirect(url_for("web.admin_vault"))
+
+
+@bp.post("/admin/vault/settings")
+@admin_required
+def admin_vault_settings():
+    set_setting("tgv_on", "1" if request.form.get("on") else "0")
+    flash("Saved.")
+    return redirect(url_for("web.admin_vault"))
+
+
+
 # ================================================================== offline mode: the whole shop saved on the customer's phone
 _OFF_CACHE = {"t": 0.0, "data": None}
 
@@ -8903,7 +9259,7 @@ def _pw_fingerprint():
     """Changes whenever something the posting host needs changed (products, pictures, prices, settings, logins)."""
     d = db()
     cfg = [(k, v) for k, v in d.execute("SELECT key,value FROM settings ORDER BY key").fetchall()
-           if not PW_STATE_RE.match(k) and not _is_host_key(k) and k != "auto_beat" and not k.startswith("wa_")]
+           if not PW_STATE_RE.match(k) and not _is_host_key(k) and k != "auto_beat" and not k.startswith(("wa_", "tgv_"))]
     parts = [cfg]
     for t in ("products", "product_photos", "color_options", "product_fabric_prices", "packages", "package_items", "custom_fabrics", "fabric_names"):
         try:
