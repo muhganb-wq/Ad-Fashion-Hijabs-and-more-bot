@@ -8457,7 +8457,7 @@ def _wa_draw_pid():
 
 
 def wa_new_caption(p):
-    """A caption never used before in the group (kept: the last 800), without any link."""
+    """A caption never used before in the group (kept: the last 3000), without any link."""
     try:
         used = json.loads(setting("wa_used", "[]") or "[]")
     except ValueError:
@@ -8472,7 +8472,7 @@ def wa_new_caption(p):
         cap += "\n\n🗓️ " + datetime.now(LAGOS).strftime("%d %b %Y, %H:%M")
         h = hashlib.sha1(_norm(cap).encode()).hexdigest()[:12]
     used.append(h)
-    set_setting("wa_used", json.dumps(used[-800:]))
+    set_setting("wa_used", json.dumps(used[-3000:]))
     return cap
 
 
@@ -8609,6 +8609,11 @@ def _vault_table():
     db().execute("""CREATE TABLE IF NOT EXISTS tg_vault(
         product_id TEXT PRIMARY KEY, name TEXT DEFAULT '', thread_id INTEGER DEFAULT 0, sig_i TEXT DEFAULT '', sig_p TEXT DEFAULT '',
         info_id INTEGER DEFAULT 0, media_ids TEXT DEFAULT '[]', state TEXT DEFAULT '', updated TEXT DEFAULT '')""")
+    have = {r[1] for r in db().execute("PRAGMA table_info(tg_vault)").fetchall()}
+    if "sig_c" not in have:
+        db().execute("ALTER TABLE tg_vault ADD COLUMN sig_c TEXT DEFAULT ''")
+    if "cap_ids" not in have:
+        db().execute("ALTER TABLE tg_vault ADD COLUMN cap_ids TEXT DEFAULT '[]'")
     db().commit()
 
 
@@ -8677,10 +8682,66 @@ def _v_topic_name(p):
     return _v_clip(prefix + (p["name"] or p["id"]), 120)
 
 
+def _v_ncaps():
+    try:
+        return max(0, min(10, int(setting("tgv_caps", "5") or 5)))
+    except ValueError:
+        return 5
+
+
 def _v_sigs(p):
     si = hashlib.sha1(json.dumps([_v_info(p), _v_topic_name(p), int(p["active"] or 0)], ensure_ascii=False).encode()).hexdigest()[:16]
     sp = hashlib.sha1(json.dumps([_v_photos(p["id"]), p["video_file_id"] or ""], ensure_ascii=False).encode()).hexdigest()[:16]
-    return si, sp
+    n = _v_ncaps()                                                  # captions depend on name, prices, description, discount, number
+    sc = "off" if not n else hashlib.sha1(f"{n}|{_build(p, 'wa', 0)[0]}".encode()).hexdigest()[:16]
+    return si, sp, sc
+
+
+def _v_cap_texts(p, n):
+    """Ready captions for the WhatsApp group, packed into as few messages as possible. Each caption sits in its own
+    tap-to-copy box. Every caption is new (none used before in the app) and has no link."""
+    import html as _h
+    caps = [wa_new_caption(p) for _ in range(n)]
+    texts, cur = [], "📋 <b>Captions for the WhatsApp group</b> · tap a box to copy it\n"
+    for i, c in enumerate(caps, 1):
+        block = f"\n<b>Caption {i}</b>\n<pre>{_h.escape(c)}</pre>"
+        if len(cur) + len(block) > 3800 and cur.strip():
+            texts.append(cur)
+            cur = ""
+        cur += block
+    texts.append(cur)
+    return texts
+
+
+def _v_sync_caps(chat, thread, p, row, fresh, sc):
+    """Returns the ids of the caption messages after bringing them up to date."""
+    ids = [] if (fresh or not row) else json.loads(row["cap_ids"] or "[]")
+    n = _v_ncaps()
+    if not n:
+        for mid in ids:
+            try:
+                _vcall("deleteMessage", chat_id=chat, message_id=mid)
+            except RuntimeError:
+                pass
+        return []
+    if not fresh and row and row["sig_c"] == sc and ids:
+        return ids
+    out = []
+    for i, text in enumerate(_v_cap_texts(p, n)):
+        if i < len(ids):
+            try:
+                _vcall("editMessageText", chat_id=chat, message_id=ids[i], text=text, parse_mode="HTML")
+                out.append(ids[i])
+                continue
+            except RuntimeError:
+                pass                                              # message gone: send a fresh one
+        out.append(_vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=text, parse_mode="HTML")["message_id"])
+    for mid in ids[len(out):]:                                    # fewer messages than before
+        try:
+            _vcall("deleteMessage", chat_id=chat, message_id=mid)
+        except RuntimeError:
+            pass
+    return out
 
 
 def _v_send_album(chat, thread, p):
@@ -8719,7 +8780,7 @@ def _v_new_topic(chat, p):
 def vault_sync_one(chat, p, row):
     """Bring one product's topic up to date. Only what changed is touched."""
     d = db()
-    si, sp = _v_sigs(p)
+    si, sp, sc = _v_sigs(p)
     pid = p["id"]
     thread = int(row["thread_id"]) if row else 0
     info_id = int(row["info_id"]) if row else 0
@@ -8761,10 +8822,11 @@ def vault_sync_one(chat, p, row):
                     done = True
         if not done:
             info_id = _vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=text)["message_id"]
-    d.execute("""INSERT INTO tg_vault(product_id,name,thread_id,sig_i,sig_p,info_id,media_ids,state,updated) VALUES(?,?,?,?,?,?,?,?,?)
+    caps = _v_sync_caps(chat, thread, p, row, fresh, sc)
+    d.execute("""INSERT INTO tg_vault(product_id,name,thread_id,sig_i,sig_p,sig_c,info_id,media_ids,cap_ids,state,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(product_id) DO UPDATE SET name=excluded.name,thread_id=excluded.thread_id,sig_i=excluded.sig_i,sig_p=excluded.sig_p,
-                 info_id=excluded.info_id,media_ids=excluded.media_ids,state=excluded.state,updated=excluded.updated""",
-              (pid, p["name"], thread, si, sp, info_id, json.dumps(media), "ok" if p["active"] else "closed", datetime.now(LAGOS).strftime("%Y-%m-%d %H:%M")))
+                 sig_c=excluded.sig_c,info_id=excluded.info_id,media_ids=excluded.media_ids,cap_ids=excluded.cap_ids,state=excluded.state,updated=excluded.updated""",
+              (pid, p["name"], thread, si, sp, sc, info_id, json.dumps(media), json.dumps(caps), "ok" if p["active"] else "closed", datetime.now(LAGOS).strftime("%Y-%m-%d %H:%M")))
     d.commit()
 
 
@@ -8777,8 +8839,8 @@ def vault_pending():
         r = rows.get(p["id"])
         if not r and not p["active"]:
             continue                                            # never sent and not in the shop: nothing to keep
-        si, sp = _v_sigs(p)
-        if not r or r["sig_i"] != si or r["sig_p"] != sp:
+        si, sp, sc = _v_sigs(p)
+        if not r or r["sig_i"] != si or r["sig_p"] != sp or r["sig_c"] != sc:
             out.append((p, r))
     return out
 
@@ -8900,6 +8962,7 @@ def admin_vault():
 <form method="post" action="{{ url_for('web.admin_vault_now') }}" style="margin-bottom:8px"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn gold sm">📤 Send all now</button></form>
 <form method="post" action="{{ url_for('web.admin_vault_settings') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if on }}> Keep it updated by itself (new, changed, sold out, restocked, removed)</label>
+<label class="l">Ready captions in each topic (for the WhatsApp group, new, no link; 0 = none)</label><input type="number" name="caps" min="0" max="10" value="{{ ncaps }}" style="width:90px">
 <p><button class="btn alt sm">Save</button></p></form>
 <p class="small mut">The first send takes a while: Telegram allows about 20 messages a minute in a group, so a big shop needs time. It continues in the background and picks up where it stopped.</p>
 {% else %}<p class="mut small" style="margin:6px 0">Not connected yet.</p>{% endif %}</div>
@@ -8911,7 +8974,7 @@ def admin_vault():
 <li>Type that name below and tap Connect. After it says connected you can set the group back to <b>Private</b>.</li></ol>
 <form method="post" action="{{ url_for('web.admin_vault_connect') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <input name="target" placeholder="@groupname" required style="width:100%"><p><button class="btn gold sm">Connect</button></p></form></div>""",
-                      chat=chat, prog=prog, busy=setting("tgv_busy", ""), last=setting("tgv_last", ""), err=setting("tgv_err", ""), on=setting("tgv_on", "1") == "1")
+                      chat=chat, prog=prog, busy=setting("tgv_busy", ""), last=setting("tgv_last", ""), err=setting("tgv_err", ""), on=setting("tgv_on", "1") == "1", ncaps=_v_ncaps())
 
 
 @bp.post("/admin/vault/connect")
@@ -8946,6 +9009,10 @@ def admin_vault_now():
 @admin_required
 def admin_vault_settings():
     set_setting("tgv_on", "1" if request.form.get("on") else "0")
+    try:
+        set_setting("tgv_caps", str(max(0, min(10, int(request.form.get("caps", "5"))))))
+    except ValueError:
+        pass
     flash("Saved.")
     return redirect(url_for("web.admin_vault"))
 
