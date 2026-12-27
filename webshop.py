@@ -4599,6 +4599,7 @@ def auto_tick(flask_app, now=None, sync=None):
                 wa_tick(flask_app, now)                                    # reminder to send a product to the WhatsApp group
                 vault_tick(flask_app)                                      # keep every product in its Telegram topic
                 vault_remind_tick(flask_app, now)                          # daily 'product for today' message in General
+                azkar_tick(flask_app, now)                                 # morning and evening azkar into their topic
             if not delegated:
                 insights_tick(flask_app)                                   # measure yesterday's posts (own thread, every 20 minutes)
                 snap_tick(flask_app, now)                                  # daily Snapchat reminder
@@ -8894,6 +8895,11 @@ def vault_job(flask_app):
             set_setting("tgv_err", err)
             if not err:
                 set_setting("tgv_last", datetime.now(LAGOS).strftime("%d %b %H:%M"))
+            if not err:
+                try:
+                    az_library_sync(chat)                         # the Azkar Library topic (only when its texts are new or missing)
+                except Exception as e:
+                    set_setting("tga_err", "Library: " + str(e)[:160])
     except Exception as e:
         try:
             with flask_app.app_context():
@@ -9060,6 +9066,19 @@ def admin_vault():
 <form method="post" action="{{ url_for('web.admin_vault_remind') }}" style="margin:6px 0"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn alt sm">🔔 Send today's product to General now</button></form>
 <p class="small mut">The first send takes a while: Telegram allows about 20 messages a minute in a group, so a big shop needs time. It continues in the background and picks up where it stopped.</p>
 {% else %}<p class="mut small" style="margin:6px 0">Not connected yet.</p>{% endif %}</div>
+{% if chat %}<div class="card" style="padding:14px;margin-bottom:12px"><b>📿 Azkar</b>
+<p class="small mut" style="margin:6px 0">Morning and evening azkar (Arabic and English, from Hisn al-Muslim, Sahih al-Bukhari and Sahih Muslim) with a business dua each time and the shop tag, posted by the app into an <b>Azkar</b> topic. A second topic, <b>Azkar Library</b>, keeps everything for you to copy or forward by hand if Railway is asleep.</p>
+<ol class="small" style="margin:6px 0 8px 18px;padding:0"><li>Tap <b>Send the library</b> and read it in Telegram against your Hisnul Muslim.</li><li>When you are happy, tick the switch below and Save.</li></ol>
+<form method="post" action="{{ url_for('web.admin_vault_azkar_library') }}" style="margin-bottom:8px"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn gold sm">📚 Send the library</button></form>
+<form method="post" action="{{ url_for('web.admin_vault_azkar') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+<label class="l"><input type="checkbox" name="on" value="1" {{ 'checked' if az_on }}> Post the azkar by itself every day</label>
+<label class="l">Morning azkar at (Nigeria time)</label><input type="time" name="m" value="{{ az_m }}">
+<label class="l">Evening azkar at (Nigeria time)</label><input type="time" name="e" value="{{ az_e }}">
+<p><button class="btn alt sm">Save</button></p></form>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<form method="post" action="{{ url_for('web.admin_vault_azkar_now') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="morning"><button class="btn alt sm">🌅 Send morning now</button></form>
+<form method="post" action="{{ url_for('web.admin_vault_azkar_now') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="evening"><button class="btn alt sm">🌙 Send evening now</button></form></div>
+{% if az_last %}<p class="small mut" style="margin:8px 0 0">Last azkar posted: {{ az_last }}</p>{% endif %}{% if az_err %}<p class="small" style="color:#c0392b;margin:6px 0 0">Problem: {{ az_err }}</p>{% endif %}</div>{% endif %}
 <div class="card" style="padding:14px"><b>{{ 'Change group' if chat else 'Connect your group' }}</b>
 <ol class="small" style="margin:8px 0 8px 18px;padding:0">
 <li>In Telegram create a <b>new group</b>, then open its name, tap <b>Edit</b> and turn on <b>Topics</b>.</li>
@@ -9068,7 +9087,9 @@ def admin_vault():
 <li>Type that name below and tap Connect. After it says connected you can set the group back to <b>Private</b>.</li></ol>
 <form method="post" action="{{ url_for('web.admin_vault_connect') }}"><input type="hidden" name="csrf" value="{{ csrf }}">
 <input name="target" placeholder="@groupname" required style="width:100%"><p><button class="btn gold sm">Connect</button></p></form></div>""",
-                      chat=chat, prog=prog, busy=setting("tgv_busy", ""), last=setting("tgv_last", ""), err=setting("tgv_err", ""), on=setting("tgv_on", "1") == "1", ncaps=_v_ncaps(), rem_on=setting("tgv_rem_on", "1") == "1", rtms=_v_rem_times())
+                      chat=chat, prog=prog, busy=setting("tgv_busy", ""), last=setting("tgv_last", ""), err=setting("tgv_err", ""), on=setting("tgv_on", "1") == "1", ncaps=_v_ncaps(), rem_on=setting("tgv_rem_on", "1") == "1", rtms=_v_rem_times(),
+                      az_on=setting("tga_on", "0") == "1", az_m=setting("tga_m", AZ_MORNING_DEFAULT), az_e=setting("tga_e", AZ_EVENING_DEFAULT),
+                      az_last=setting("tga_last", ""), az_err=setting("tga_err", ""))
 
 
 @bp.post("/admin/vault/connect")
@@ -9116,6 +9137,312 @@ def admin_vault_settings():
     set_setting("tgv_rem_times", ",".join(sorted(tms) or ["09:00"]))
     set_setting("tgv_rem_sent", "")
     flash("Saved.")
+    return redirect(url_for("web.admin_vault"))
+
+
+
+# ================================================================== Azkar: morning and evening azkar posted by the app into a topic, plus a library topic (plan B)
+AZKAR_VERSION = "1"          # change when the texts change: the library topic is then refreshed
+AZ_MORNING_DEFAULT, AZ_EVENING_DEFAULT = "07:00", "16:30"
+AZ_LATE_HOURS = 3
+
+# (title, arabic_morning, arabic_evening or None, english_morning, english_evening or None, count, source, when)  when: "both" | "morning" | "evening"
+AZ_ITEMS = [
+    ("Ayat al-Kursi",
+     "اللَّهُ لَا إِلَٰهَ إِلَّا هُوَ الْحَيُّ الْقَيُّومُ ۚ لَا تَأْخُذُهُ سِنَةٌ وَلَا نَوْمٌ ۚ لَهُ مَا فِي السَّمَاوَاتِ وَمَا فِي الْأَرْضِ ۗ مَنْ ذَا الَّذِي يَشْفَعُ عِنْدَهُ إِلَّا بِإِذْنِهِ ۚ يَعْلَمُ مَا بَيْنَ أَيْدِيهِمْ وَمَا خَلْفَهُمْ ۖ وَلَا يُحِيطُونَ بِشَيْءٍ مِنْ عِلْمِهِ إِلَّا بِمَا شَاءَ ۚ وَسِعَ كُرْسِيُّهُ السَّمَاوَاتِ وَالْأَرْضَ ۖ وَلَا يَئُودُهُ حِفْظُهُمَا ۚ وَهُوَ الْعَلِيُّ الْعَظِيمُ",
+     None,
+     "Allah! There is no deity worthy of worship except Him, the Ever-Living, the Sustainer of all existence. Neither drowsiness nor sleep overtakes Him. To Him belongs whatever is in the heavens and whatever is on the earth. Who is it that can intercede with Him except by His permission? He knows what is before them and what is behind them, and they encompass nothing of His knowledge except what He wills. His Kursi extends over the heavens and the earth, and their preservation does not tire Him. And He is the Most High, the Most Great.",
+     None, "Once", "Qur'an 2:255 · Hisn al-Muslim 75 (al-Hakim; an-Nasa'i)", "both"),
+    ("Surah al-Ikhlas, al-Falaq and an-Nas",
+     "قُلْ هُوَ اللَّهُ أَحَدٌ ۝ اللَّهُ الصَّمَدُ ۝ لَمْ يَلِدْ وَلَمْ يُولَدْ ۝ وَلَمْ يَكُنْ لَهُ كُفُوًا أَحَدٌ\n\nقُلْ أَعُوذُ بِرَبِّ الْفَلَقِ ۝ مِنْ شَرِّ مَا خَلَقَ ۝ وَمِنْ شَرِّ غَاسِقٍ إِذَا وَقَبَ ۝ وَمِنْ شَرِّ النَّفَّاثَاتِ فِي الْعُقَدِ ۝ وَمِنْ شَرِّ حَاسِدٍ إِذَا حَسَدَ\n\nقُلْ أَعُوذُ بِرَبِّ النَّاسِ ۝ مَلِكِ النَّاسِ ۝ إِلَٰهِ النَّاسِ ۝ مِنْ شَرِّ الْوَسْوَاسِ الْخَنَّاسِ ۝ الَّذِي يُوَسْوِسُ فِي صُدُورِ النَّاسِ ۝ مِنَ الْجِنَّةِ وَالنَّاسِ",
+     None,
+     "Say: He is Allah, the One. Allah, the Eternal Refuge. He neither begets nor is born, nor is there anyone comparable to Him.\nSay: I seek refuge in the Lord of daybreak, from the evil of what He has created, from the evil of the darkness when it settles, from the evil of those who blow on knots, and from the evil of an envier when he envies.\nSay: I seek refuge in the Lord of mankind, the King of mankind, the God of mankind, from the evil of the retreating whisperer, who whispers in the hearts of mankind, from among jinn and mankind.",
+     None, "3 times each", "Qur'an 112, 113, 114 · Hisn al-Muslim 76 (Abu Dawud; at-Tirmidhi)", "both"),
+    ("Dominion belongs to Allah", "أَصْبَحْنَا وَأَصْبَحَ الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا إِلَهَ إِلَّا اللَّهُ وَحْدَهُ لَا شَرِيكَ لَهُ، لَهُ الْمُلْكُ وَلَهُ الْحَمْدُ وَهُوَ عَلَى كُلِّ شَيْءٍ قَدِيرٌ، رَبِّ أَسْأَلُكَ خَيْرَ مَا فِي هَذَا الْيَوْمِ وَخَيْرَ مَا بَعْدَهُ، وَأَعُوذُ بِكَ مِنْ شَرِّ مَا فِي هَذَا الْيَوْمِ وَشَرِّ مَا بَعْدَهُ، رَبِّ أَعُوذُ بِكَ مِنَ الْكَسَلِ وَسُوءِ الْكِبَرِ، رَبِّ أَعُوذُ بِكَ مِنْ عَذَابٍ فِي النَّارِ وَعَذَابٍ فِي الْقَبْرِ",
+     "أَمْسَيْنَا وَأَمْسَى الْمُلْكُ لِلَّهِ، وَالْحَمْدُ لِلَّهِ، لَا إِلَهَ إِلَّا اللَّهُ وَحْدَهُ لَا شَرِيكَ لَهُ، لَهُ الْمُلْكُ وَلَهُ الْحَمْدُ وَهُوَ عَلَى كُلِّ شَيْءٍ قَدِيرٌ، رَبِّ أَسْأَلُكَ خَيْرَ مَا فِي هَذِهِ اللَّيْلَةِ وَخَيْرَ مَا بَعْدَهَا، وَأَعُوذُ بِكَ مِنْ شَرِّ مَا فِي هَذِهِ اللَّيْلَةِ وَشَرِّ مَا بَعْدَهَا، رَبِّ أَعُوذُ بِكَ مِنَ الْكَسَلِ وَسُوءِ الْكِبَرِ، رَبِّ أَعُوذُ بِكَ مِنْ عَذَابٍ فِي النَّارِ وَعَذَابٍ فِي الْقَبْرِ",
+     "We have reached the morning and the dominion belongs to Allah; all praise is for Allah. None has the right to be worshipped but Allah alone, without partner. His is the dominion and His is the praise, and He is over all things capable. My Lord, I ask You for the good of this day and the good of what follows it, and I seek refuge in You from the evil of this day and the evil of what follows it. My Lord, I seek refuge in You from laziness and the evils of old age. My Lord, I seek refuge in You from the punishment of the Fire and the punishment of the grave.",
+     "We have reached the evening and the dominion belongs to Allah; all praise is for Allah. None has the right to be worshipped but Allah alone, without partner. His is the dominion and His is the praise, and He is over all things capable. My Lord, I ask You for the good of this night and the good of what follows it, and I seek refuge in You from the evil of this night and the evil of what follows it. My Lord, I seek refuge in You from laziness and the evils of old age. My Lord, I seek refuge in You from the punishment of the Fire and the punishment of the grave.",
+     "Once", "Hisn al-Muslim 77 · Sahih Muslim 4/2088", "both"),
+    ("By You we live and die", "اللَّهُمَّ بِكَ أَصْبَحْنَا، وَبِكَ أَمْسَيْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ النُّشُورُ",
+     "اللَّهُمَّ بِكَ أَمْسَيْنَا، وَبِكَ أَصْبَحْنَا، وَبِكَ نَحْيَا، وَبِكَ نَمُوتُ، وَإِلَيْكَ الْمَصِيرُ",
+     "O Allah, by You we have reached the morning, by You we reach the evening, by You we live and by You we die, and to You is the resurrection.",
+     "O Allah, by You we have reached the evening, by You we reach the morning, by You we live and by You we die, and to You is the final return.",
+     "Once", "Hisn al-Muslim 78 · at-Tirmidhi 5/466", "both"),
+    ("Sayyid al-Istighfar (the master of seeking forgiveness)", "اللَّهُمَّ أَنْتَ رَبِّي لَا إِلَهَ إِلَّا أَنْتَ، خَلَقْتَنِي وَأَنَا عَبْدُكَ، وَأَنَا عَلَى عَهْدِكَ وَوَعْدِكَ مَا اسْتَطَعْتُ، أَعُوذُ بِكَ مِنْ شَرِّ مَا صَنَعْتُ، أَبُوءُ لَكَ بِنِعْمَتِكَ عَلَيَّ، وَأَبُوءُ بِذَنْبِي فَاغْفِرْ لِي، فَإِنَّهُ لَا يَغْفِرُ الذُّنُوبَ إِلَّا أَنْتَ",
+     None,
+     "O Allah, You are my Lord; none has the right to be worshipped but You. You created me and I am Your servant, and I keep Your covenant and promise as best I can. I seek refuge in You from the evil of what I have done. I acknowledge Your favour upon me and I acknowledge my sin, so forgive me, for none forgives sins but You.",
+     None, "Once", "Hisn al-Muslim 79 · Sahih al-Bukhari 7/150", "both"),
+    ("Calling Allah and His angels to witness", "اللَّهُمَّ إِنِّي أَصْبَحْتُ أُشْهِدُكَ، وَأُشْهِدُ حَمَلَةَ عَرْشِكَ، وَمَلَائِكَتَكَ، وَجَمِيعَ خَلْقِكَ، أَنَّكَ أَنْتَ اللَّهُ لَا إِلَهَ إِلَّا أَنْتَ وَحْدَكَ لَا شَرِيكَ لَكَ، وَأَنَّ مُحَمَّدًا عَبْدُكَ وَرَسُولُكَ",
+     "اللَّهُمَّ إِنِّي أَمْسَيْتُ أُشْهِدُكَ، وَأُشْهِدُ حَمَلَةَ عَرْشِكَ، وَمَلَائِكَتَكَ، وَجَمِيعَ خَلْقِكَ، أَنَّكَ أَنْتَ اللَّهُ لَا إِلَهَ إِلَّا أَنْتَ وَحْدَكَ لَا شَرِيكَ لَكَ، وَأَنَّ مُحَمَّدًا عَبْدُكَ وَرَسُولُكَ",
+     "O Allah, I have reached the morning calling You, the bearers of Your Throne, Your angels and all of Your creation to witness that You are Allah; none has the right to be worshipped but You alone, without partner, and that Muhammad is Your servant and Messenger.",
+     "O Allah, I have reached the evening calling You, the bearers of Your Throne, Your angels and all of Your creation to witness that You are Allah; none has the right to be worshipped but You alone, without partner, and that Muhammad is Your servant and Messenger.",
+     "4 times", "Abu Dawud 4/317 · Hisn al-Muslim", "both"),
+    ("Well-being in body, hearing and sight", "اللَّهُمَّ عَافِنِي فِي بَدَنِي، اللَّهُمَّ عَافِنِي فِي سَمْعِي، اللَّهُمَّ عَافِنِي فِي بَصَرِي، لَا إِلَهَ إِلَّا أَنْتَ",
+     None,
+     "O Allah, grant me well-being in my body. O Allah, grant me well-being in my hearing. O Allah, grant me well-being in my sight. None has the right to be worshipped but You.",
+     None, "3 times", "Abu Dawud 4/324 · Hisn al-Muslim", "both"),
+    ("Refuge from disbelief and poverty", "اللَّهُمَّ إِنِّي أَعُوذُ بِكَ مِنَ الْكُفْرِ وَالْفَقْرِ، وَأَعُوذُ بِكَ مِنْ عَذَابِ الْقَبْرِ، لَا إِلَهَ إِلَّا أَنْتَ",
+     None,
+     "O Allah, I seek refuge in You from disbelief and poverty, and I seek refuge in You from the punishment of the grave. None has the right to be worshipped but You.",
+     None, "3 times", "Abu Dawud 4/324 · Hisn al-Muslim", "both"),
+    ("Allah is sufficient for me", "حَسْبِيَ اللَّهُ لَا إِلَهَ إِلَّا هُوَ عَلَيْهِ تَوَكَّلْتُ وَهُوَ رَبُّ الْعَرْشِ الْعَظِيمِ",
+     None,
+     "Allah is sufficient for me; none has the right to be worshipped but Him. In Him I place my trust, and He is the Lord of the Mighty Throne.",
+     None, "7 times", "Abu Dawud 4/321 · Hisn al-Muslim", "both"),
+    ("Nothing harms with His name", "بِسْمِ اللَّهِ الَّذِي لَا يَضُرُّ مَعَ اسْمِهِ شَيْءٌ فِي الْأَرْضِ وَلَا فِي السَّمَاءِ وَهُوَ السَّمِيعُ الْعَلِيمُ",
+     None,
+     "In the name of Allah, with whose name nothing on earth or in heaven can cause harm, and He is the All-Hearing, the All-Knowing.",
+     None, "3 times", "Abu Dawud 4/323 · at-Tirmidhi 5/465", "both"),
+    ("Pleased with Allah as my Lord", "رَضِيتُ بِاللَّهِ رَبًّا، وَبِالْإِسْلَامِ دِينًا، وَبِمُحَمَّدٍ صَلَّى اللَّهُ عَلَيْهِ وَسَلَّمَ نَبِيًّا",
+     None,
+     "I am pleased with Allah as my Lord, with Islam as my religion, and with Muhammad ﷺ as my Prophet.",
+     None, "3 times", "Abu Dawud 4/318 · at-Tirmidhi 5/465 · Hisn al-Muslim", "both"),
+    ("O Ever-Living, O Sustainer", "يَا حَيُّ يَا قَيُّومُ بِرَحْمَتِكَ أَسْتَغِيثُ، أَصْلِحْ لِي شَأْنِي كُلَّهُ، وَلَا تَكِلْنِي إِلَى نَفْسِي طَرْفَةَ عَيْنٍ",
+     None,
+     "O Ever-Living, O Sustainer, by Your mercy I seek help. Set right all my affairs, and do not leave me to myself even for the blink of an eye.",
+     None, "Once", "al-Hakim 1/545 · Hisn al-Muslim", "both"),
+    ("Dua for knowledge, good provision and accepted deeds", "اللَّهُمَّ إِنِّي أَسْأَلُكَ عِلْمًا نَافِعًا، وَرِزْقًا طَيِّبًا، وَعَمَلًا مُتَقَبَّلًا",
+     None,
+     "O Allah, I ask You for beneficial knowledge, good provision, and accepted deeds.",
+     None, "Once (after Fajr)", "Ibn Majah 1/152 · Hisn al-Muslim", "morning"),
+    ("Refuge in Allah's perfect words", "أَعُوذُ بِكَلِمَاتِ اللَّهِ التَّامَّاتِ مِنْ شَرِّ مَا خَلَقَ",
+     None,
+     "I seek refuge in the perfect words of Allah from the evil of what He has created.",
+     None, "3 times", "Sahih Muslim 4/2081 · Hisn al-Muslim", "evening"),
+    ("Glory and praise to Allah", "سُبْحَانَ اللَّهِ وَبِحَمْدِهِ",
+     None, "Glory is to Allah and praise is to Him.", None, "100 times", "Sahih Muslim 4/2071 · Sahih al-Bukhari · Hisn al-Muslim", "both"),
+    ("Tawhid", "لَا إِلَهَ إِلَّا اللَّهُ وَحْدَهُ لَا شَرِيكَ لَهُ، لَهُ الْمُلْكُ وَلَهُ الْحَمْدُ وَهُوَ عَلَى كُلِّ شَيْءٍ قَدِيرٌ",
+     None,
+     "None has the right to be worshipped but Allah alone, without partner. His is the dominion and His is the praise, and He is over all things capable.",
+     None, "10 times (or at least once)", "Abu Dawud 4/319 · Ibn Majah · Hisn al-Muslim", "both"),
+    ("Seeking forgiveness", "أَسْتَغْفِرُ اللَّهَ وَأَتُوبُ إِلَيْهِ",
+     None, "I seek forgiveness from Allah and I turn to Him in repentance.", None, "100 times a day", "Sahih al-Bukhari · Sahih Muslim 4/2075", "both"),
+]
+
+# business and provision duas: one is posted with each session, in turn
+AZ_BUSINESS = [
+    ("Halal provision", "اللَّهُمَّ اكْفِنِي بِحَلَالِكَ عَنْ حَرَامِكَ، وَأَغْنِنِي بِفَضْلِكَ عَمَّنْ سِوَاكَ",
+     "O Allah, suffice me with what You have made lawful so that I do not need what You have made unlawful, and make me independent of everyone besides You by Your favour.",
+     "at-Tirmidhi 5/560 · Hisn al-Muslim"),
+    ("Asking Allah for good", "رَبِّ إِنِّي لِمَا أَنزَلْتَ إِلَيَّ مِنْ خَيْرٍ فَقِيرٌ",
+     "My Lord, truly I am in need of whatever good You send down to me.",
+     "Qur'an 28:24"),
+    ("Ease in every matter", "اللَّهُمَّ لَا سَهْلَ إِلَّا مَا جَعَلْتَهُ سَهْلًا، وَأَنْتَ تَجْعَلُ الْحَزْنَ إِذَا شِئْتَ سَهْلًا",
+     "O Allah, nothing is easy except what You make easy, and You make the difficult easy if You wish.",
+     "Ibn Hibban · Hisn al-Muslim"),
+    ("Good in this world and the next", "رَبَّنَا آتِنَا فِي الدُّنْيَا حَسَنَةً وَفِي الْآخِرَةِ حَسَنَةً وَقِنَا عَذَابَ النَّارِ",
+     "Our Lord, give us good in this world and good in the Hereafter, and protect us from the punishment of the Fire.",
+     "Qur'an 2:201 · Sahih al-Bukhari · Sahih Muslim"),
+    ("Refuge from worry, laziness and debt", "اللَّهُمَّ إِنِّي أَعُوذُ بِكَ مِنَ الْهَمِّ وَالْحَزَنِ، وَالْعَجْزِ وَالْكَسَلِ، وَالْبُخْلِ وَالْجُبْنِ، وَضَلَعِ الدَّيْنِ وَغَلَبَةِ الرِّجَالِ",
+     "O Allah, I seek refuge in You from worry and grief, from weakness and laziness, from miserliness and cowardice, from the burden of debt and from being overpowered by men.",
+     "Sahih al-Bukhari 7/158 · Hisn al-Muslim"),
+]
+assert all(len(_i) == 8 and _i[7] in ("both", "morning", "evening") for _i in AZ_ITEMS), "azkar list: every entry needs 8 fields"
+assert all(len(_b) == 4 for _b in AZ_BUSINESS), "business duas: every entry needs 4 fields"
+AZ_NOTE = "May Allah accept from us all. Texts are from Hisn al-Muslim, Sahih al-Bukhari and Sahih Muslim."
+
+
+def _az_e(t):
+    import html as _h
+    return _h.escape(t or "")
+
+
+def _az_item_block(it, kind):
+    title, ar_m, ar_e, en_m, en_e, count, src, when = it
+    ar = (ar_e if (kind == "evening" and ar_e) else ar_m)
+    en = (en_e if (kind == "evening" and en_e) else en_m)
+    return f"📿 <b>{_az_e(title)}</b>\n{_az_e(ar)}\n\n<i>{_az_e(en)}</i>\n\n🔁 {_az_e(count)}\n📖 {_az_e(src)}"
+
+
+def _az_business_block(b):
+    title, ar, en, src = b
+    return f"💼 <b>Business dua: {_az_e(title)}</b>\n{_az_e(ar)}\n\n<i>{_az_e(en)}</i>\n\n📖 {_az_e(src)}"
+
+
+def _az_pack(blocks, head="", tail=""):
+    texts, cur = [], head
+    for b in blocks:
+        piece = ("\n\n" if cur else "") + b
+        if len(cur) + len(piece) > 3700 and cur:
+            texts.append(cur)
+            cur, piece = "", b
+        cur += piece
+    if tail:
+        cur += "\n\n" + tail
+    texts.append(cur)
+    return texts
+
+
+def az_tag():
+    return f"🛍️ {_az_e(APP_NAME)} · #ADFashion"
+
+
+def az_session_texts(kind, business_index=None, with_tag=True):
+    items = [it for it in AZ_ITEMS if it[7] in ("both", kind)]
+    blocks = [_az_item_block(it, kind) for it in items]
+    if business_index is not None:
+        blocks.append(_az_business_block(AZ_BUSINESS[business_index % len(AZ_BUSINESS)]))
+    head = ("🌅 <b>Morning Azkar · أَذْكَارُ الصَّبَاحِ</b>" if kind == "morning" else "🌙 <b>Evening Azkar · أَذْكَارُ الْمَسَاءِ</b>") + \
+           "\n" + datetime.now(LAGOS).strftime("%A %d %B %Y")
+    tail = "🤲 " + _az_e(AZ_NOTE) + ("\n" + az_tag() if with_tag else "")
+    return _az_pack(blocks, head, tail)
+
+
+def _az_thread(key, name, chat):
+    t = setting(key, "")
+    if t:
+        return int(t)
+    tid = _vcall("createForumTopic", chat_id=chat, name=name)["message_thread_id"]
+    set_setting(key, str(tid))
+    return tid
+
+
+def _az_send(chat, key, name, texts):
+    thread = _az_thread(key, name, chat)
+    out = []
+    for tx in texts:
+        try:
+            out.append(_vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=tx, parse_mode="HTML")["message_id"])
+        except RuntimeError as e:
+            m = str(e).lower()
+            if "thread not found" in m or "topic" in m and "deleted" in m:       # topic deleted by hand: make a new one
+                set_setting(key, "")
+                thread = _az_thread(key, name, chat)
+                out.append(_vcall("sendMessage", chat_id=chat, message_thread_id=thread, text=tx, parse_mode="HTML")["message_id"])
+            else:
+                raise
+    return out
+
+
+def az_post(flask_app, kind):
+    """Post the morning or evening azkar (own thread)."""
+    def run():
+        try:
+            with flask_app.app_context():
+                chat = setting("tgv_chat", "")
+                if not chat:
+                    return
+                try:
+                    deck = json.loads(setting("tga_bdeck", "[]") or "[]")
+                except ValueError:
+                    deck = []
+                if not deck:
+                    deck = list(range(len(AZ_BUSINESS)))
+                    random.shuffle(deck)
+                bi = deck.pop(0)
+                set_setting("tga_bdeck", json.dumps(deck))
+                _az_send(chat, "tga_thread", "📿 Azkar", az_session_texts(kind, bi))
+                set_setting("tga_last", datetime.now(LAGOS).strftime("%d %b %H:%M") + (" morning" if kind == "morning" else " evening"))
+                set_setting("tga_err", "")
+                try:
+                    push_admins("📿 " + ("Morning" if kind == "morning" else "Evening") + " azkar posted", "It is now in the Azkar topic of your group.", url="/admin/vault", tag="azkar")
+                except Exception:
+                    pass
+        except Exception as e:
+            try:
+                with flask_app.app_context():
+                    set_setting("tga_err", "Azkar: " + str(e)[:160])
+            except Exception:
+                pass
+    threading.Thread(target=run, daemon=True, name="azkar").start()
+
+
+def az_library_sync(chat, force=False):
+    """The library topic (plan B): full morning set, full evening set and every business dua, to copy or forward by hand."""
+    if not force and setting("tga_lib_ver", "") == AZKAR_VERSION and setting("tga_lib_thread", ""):
+        return
+    for mid in json.loads(setting("tga_lib_ids", "[]") or "[]"):
+        try:
+            _vcall("deleteMessage", chat_id=chat, message_id=mid)
+        except RuntimeError:
+            pass
+    texts = ["📚 <b>AZKAR LIBRARY · plan B</b>\nIf Railway is asleep, open this topic, long-press a message, tap Forward and send it to the Azkar topic (or to your WhatsApp group). Morning set first, then evening set, then the business duas."]
+    texts += az_session_texts("morning", None, with_tag=False)
+    texts += az_session_texts("evening", None, with_tag=False)
+    texts += _az_pack([_az_business_block(b) for b in AZ_BUSINESS], "💼 <b>Business and provision duas</b>", az_tag())
+    ids = _az_send(chat, "tga_lib_thread", "📚 Azkar Library (plan B)", texts)
+    set_setting("tga_lib_ids", json.dumps(ids))
+    set_setting("tga_lib_ver", AZKAR_VERSION)
+
+
+def az_library_job(flask_app, force=False):
+    def run():
+        try:
+            with flask_app.app_context():
+                chat = setting("tgv_chat", "")
+                if chat:
+                    az_library_sync(chat, force)
+                    set_setting("tga_err", "")
+        except Exception as e:
+            try:
+                with flask_app.app_context():
+                    set_setting("tga_err", "Library: " + str(e)[:160])
+            except Exception:
+                pass
+    threading.Thread(target=run, daemon=True, name="azkar-lib").start()
+
+
+def azkar_tick(flask_app, now=None):
+    try:
+        if setting("tga_on", "0") != "1" or not setting("tgv_chat", ""):
+            return
+        now = now or datetime.now(LAGOS)
+        day = now.strftime("%Y-%m-%d")
+        try:
+            sent = json.loads(setting("tga_sent", "{}") or "{}")
+        except ValueError:
+            sent = {}
+        if sent.get("day") != day:
+            sent = {"day": day, "k": []}
+        for kind, key, dflt in (("morning", "tga_m", AZ_MORNING_DEFAULT), ("evening", "tga_e", AZ_EVENING_DEFAULT)):
+            tm = setting(key, dflt) or dflt
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", tm):
+                tm = dflt
+            hh, mm = tm.split(":")
+            due = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+            if now < due or (now - due).total_seconds() > AZ_LATE_HOURS * 3600 or kind in sent["k"]:
+                continue
+            sent["k"].append(kind)
+            set_setting("tga_sent", json.dumps(sent))
+            az_post(flask_app, kind)
+            break
+    except Exception:
+        pass
+
+
+@bp.post("/admin/vault/azkar")
+@admin_required
+def admin_vault_azkar():
+    f = request.form
+    set_setting("tga_on", "1" if f.get("on") else "0")
+    for key, name, dflt in (("tga_m", "m", AZ_MORNING_DEFAULT), ("tga_e", "e", AZ_EVENING_DEFAULT)):
+        t = (f.get(name, "") or "").strip()
+        set_setting(key, t if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t) else dflt)
+    set_setting("tga_sent", "")
+    flash("Saved. " + ("Azkar will be posted by itself." if f.get("on") else "Automatic azkar is off."))
+    return redirect(url_for("web.admin_vault"))
+
+
+@bp.post("/admin/vault/azkar/now")
+@admin_required
+def admin_vault_azkar_now():
+    if not setting("tgv_chat", ""):
+        flash("Connect the group first.")
+    else:
+        kind = "evening" if request.form.get("kind") == "evening" else "morning"
+        az_post(current_app._get_current_object(), kind)
+        flash(f"Sending the {kind} azkar now. Open the Azkar topic in your group.")
+    return redirect(url_for("web.admin_vault"))
+
+
+@bp.post("/admin/vault/azkar/library")
+@admin_required
+def admin_vault_azkar_library():
+    if not setting("tgv_chat", ""):
+        flash("Connect the group first.")
+    else:
+        az_library_job(current_app._get_current_object(), force=True)
+        flash("Sending the Azkar Library topic. Read it in your group, check it against your Hisnul Muslim, then switch the automatic azkar on.")
     return redirect(url_for("web.admin_vault"))
 
 
@@ -9428,7 +9755,7 @@ def _pw_fingerprint():
     """Changes whenever something the posting host needs changed (products, pictures, prices, settings, logins)."""
     d = db()
     cfg = [(k, v) for k, v in d.execute("SELECT key,value FROM settings ORDER BY key").fetchall()
-           if not PW_STATE_RE.match(k) and not _is_host_key(k) and k != "auto_beat" and not k.startswith(("wa_", "tgv_"))]
+           if not PW_STATE_RE.match(k) and not _is_host_key(k) and k != "auto_beat" and not k.startswith(("wa_", "tgv_", "tga_"))]
     parts = [cfg]
     for t in ("products", "product_photos", "color_options", "product_fabric_prices", "packages", "package_items", "custom_fabrics", "fabric_names"):
         try:
