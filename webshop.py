@@ -4079,6 +4079,74 @@ def fresh_reel_caption(p, plat, start=0):
     return cap + " " + time.strftime("%d%b")
 
 
+# ---- Location tag: every Facebook / Instagram post can carry a place (default: Bauchi). Best effort, never stops a post.
+_LOC = threading.local()
+
+
+def loc_id():
+    """The Facebook place ID to tag, or '' when tagging is off or nothing is set."""
+    if setting("loc_on", "1") != "1":
+        return ""
+    v = re.sub(r"\D", "", setting("loc_id", "") or "")
+    return v if len(v) >= 5 else ""
+
+
+def _lp(key):
+    i = loc_id()
+    return {key: i} if i and not getattr(_LOC, "off", False) else {}
+
+
+def _loc_note(err=""):
+    try:
+        now = f"{datetime.now(LAGOS):%d %b %H:%M}"
+        if err:
+            set_setting("auto_err_loc", f"{now} {err}"[:300])
+        else:
+            set_setting("auto_last_loc", f"{now} tagged {setting('loc_name', 'place')}")
+            set_setting("auto_err_loc", "")
+    except Exception:
+        pass
+
+
+def _loc_retry(fn):
+    """Run a posting function with the location. If the platform refuses the location, post again without it and say why."""
+    @wraps(fn)
+    def w(*a, **k):
+        if not loc_id():
+            return fn(*a, **k)
+        try:
+            r = fn(*a, **k)
+            _loc_note()
+            return r
+        except RuntimeError as e:
+            m = str(e).lower()
+            if not any(x in m for x in ("location", "place", "invalid parameter")):
+                raise
+            _LOC.off = True
+            try:
+                r = fn(*a, **k)
+            finally:
+                _LOC.off = False
+            _loc_note("Not tagged: " + str(e))
+            return r
+    return w
+
+
+def loc_search(q):
+    """Ask Facebook for places called q. Returns [(id, label)]; raises RuntimeError with Facebook's own words."""
+    tok = setting("meta_page_token")
+    if not tok:
+        raise RuntimeError("Connect Facebook first.")
+    d = _graph("GET", "/search", {"type": "place", "q": q, "fields": "id,name,location", "limit": "10", "access_token": tok})
+    out = []
+    for x in d.get("data", []):
+        lo = x.get("location") or {}
+        lab = x.get("name", "")
+        extra = ", ".join(v for v in (lo.get("city"), lo.get("state"), lo.get("country")) if v)
+        out.append((str(x.get("id", "")), lab + (f" · {extra}" if extra else "")))
+    return out
+
+
 # ---- Stories: every photo or Reel that goes to Facebook / Instagram is also put on that platform's Story (best effort, never stops the post)
 def stories_on():
     return setting("story_on", "1") == "1"
@@ -4142,19 +4210,20 @@ def add_story(plat, url, video=False):
 
 
 
+@_loc_retry
 def post_facebook(img_urls, caption):
     if isinstance(img_urls, str):
         img_urls = [img_urls]
     page, tok = setting("meta_fb_page_id"), setting("meta_page_token")
     if len(img_urls) == 1:
-        r = _graph("POST", f"/{page}/photos", {"url": img_urls[0], "caption": caption, "access_token": tok})
+        r = _graph("POST", f"/{page}/photos", dict({"url": img_urls[0], "caption": caption, "access_token": tok}, **_lp("place")))
         add_story("fb", img_urls[0])
         return r.get("post_id") or r.get("id", "")
     ids = []
     for u in img_urls:                           # upload every photo unpublished, then attach them all to ONE post
         ids.append(_graph("POST", f"/{page}/photos", {"url": u, "published": "false", "access_token": tok})["id"])
-    r = _graph("POST", f"/{page}/feed", {"message": caption, "access_token": tok,
-                                          "attached_media": json.dumps([{"media_fbid": i} for i in ids])})
+    r = _graph("POST", f"/{page}/feed", dict({"message": caption, "access_token": tok,
+                                          "attached_media": json.dumps([{"media_fbid": i} for i in ids])}, **_lp("place")))
     add_story("fb", img_urls[0])
     return r.get("id", "")
 
@@ -4223,21 +4292,22 @@ def post_instagram(img_urls, caption):
     return rid
 
 
+@_loc_retry
 def _post_instagram(img_urls, caption):
     if isinstance(img_urls, str):
         img_urls = [img_urls]
     base, tok = _ig_target()
     ig = setting("meta_ig_id")
     if len(img_urls) == 1:
-        cid = _graph("POST", f"/{ig}/media", {"image_url": img_urls[0], "caption": caption, "access_token": tok}, base=base)["id"]
+        cid = _graph("POST", f"/{ig}/media", dict({"image_url": img_urls[0], "caption": caption, "access_token": tok}, **_lp("location_id")), base=base)["id"]
     else:                                        # swipe post (carousel): one container per photo, then one for the post
         kids = []
         for u in img_urls:
             kids.append(_graph("POST", f"/{ig}/media", {"image_url": u, "is_carousel_item": "true", "access_token": tok}, base=base)["id"])
         for k in kids:
             _ig_wait(k, tok, base)
-        cid = _graph("POST", f"/{ig}/media", {"media_type": "CAROUSEL", "children": ",".join(kids),
-                                              "caption": caption, "access_token": tok}, base=base)["id"]
+        cid = _graph("POST", f"/{ig}/media", dict({"media_type": "CAROUSEL", "children": ",".join(kids),
+                                              "caption": caption, "access_token": tok}, **_lp("location_id")), base=base)["id"]
     _ig_wait(cid, tok, base)
     return _ig_publish(ig, cid, tok, base)
 
@@ -4702,7 +4772,8 @@ def auto_status():
         return " · ".join(f"{s:%a %H:%M}" for s, pt in best) or "off"
     return {"next_gen": nxt_gen(), "alive": age is not None and age < 90, "age": age, "last": setting("auto_last", ""), "err": setting("auto_err", ""),
             "next_photo": nxt("photo"), "next_reel": nxt("reel"),
-            "story_last": setting("auto_last_story", ""), "story_err": setting("auto_err_story", "")}
+            "story_last": setting("auto_last_story", ""), "story_err": setting("auto_err_story", ""),
+            "loc_last": setting("auto_last_loc", ""), "loc_err": setting("auto_err_loc", "")}
 
 
 @bp.post("/admin/share/auto")
@@ -4767,6 +4838,10 @@ def admin_share():
 <div class="card" style="padding:14px;margin-bottom:12px"><b>📦 Telegram product vault</b>
 <p class="small mut" style="margin:6px 0">Every product in its own topic (folder) in a Telegram group, so you can reach them even when the app is offline.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_vault') }}">📦 Open vault</a></div></div>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>📍 Location tag</b>
+<p class="small mut" style="margin:6px 0">{% if lname %}Every Facebook and Instagram post is tagged: <b>{{ lname }}</b>{% else %}No place chosen yet.{% endif %}</p>
+{% if st.loc_last %}<p class="small mut" style="margin:0 0 6px">Last: {{ st.loc_last }}</p>{% endif %}{% if st.loc_err %}<p class="small" style="color:#c0392b;margin:0 0 6px">Location problem: {{ st.loc_err }}</p>{% endif %}
+<div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_location') }}">📍 Set location</a></div></div>
 <div class="card" style="padding:14px;margin-bottom:12px"><b>💬 WhatsApp group</b>
 <p class="small mut" style="margin:6px 0">A product with its own new caption (no link) to send to the shop group in two taps, with reminders.</p>
 <div class="row"><a class="btn gold sm" href="{{ url_for('web.admin_whatsapp') }}">💬 Open WhatsApp group</a></div></div>
@@ -4815,7 +4890,7 @@ def admin_share():
 {{ '✅' if r['status']=='ok' else '❌' }} {{ r['platform']|title }}{% if r['auto'] %} 🤖{% endif %} · {{ r['name'] or r['product_id'] }} · {{ r['created_at'][:16] }}{% if r['error'] %}<div class="mut">{{ r['error'] }}</div>{% endif %}</div>{% endfor %}{% endif %}""",
                       rdy=rdy, prods=prods, share_text=share_text, recent=recent, fb_name=setting("meta_page_name"), ig_name=setting("meta_ig_name"),
                       af=setting("auto_fb", "1") == "1", ai=setting("auto_ig", "1") == "1",
-                      st=auto_status(), gon=auto_gen_on(), gt=gen_times(), gn=gen_per_part(), pon=auto_photo_on(), ron=auto_reel_on(), story_on=stories_on(), phours=photo_hours(), rhours=reel_hours(),
+                      st=auto_status(), gon=auto_gen_on(), gt=gen_times(), gn=gen_per_part(), pon=auto_photo_on(), ron=auto_reel_on(), story_on=stories_on(), lname=(setting('loc_name', '') if loc_id() else ''), phours=photo_hours(), rhours=reel_hours(),
                       nxt=pick_auto_product("reel"), jobs=_jobs, busy=any(j["status"] in ("queued", "working") for j in _jobs), sig=_job_sig())
 
 
@@ -5991,10 +6066,11 @@ def post_instagram_reel(video_url, caption, cover_url=None):
     return rid
 
 
+@_loc_retry
 def _post_instagram_reel(video_url, caption, cover_url=None):
     base, tok = _ig_target()
     ig = setting("meta_ig_id")
-    params = {"media_type": "REELS", "video_url": video_url, "caption": caption, "share_to_feed": "true", "access_token": tok}
+    params = dict({"media_type": "REELS", "video_url": video_url, "caption": caption, "share_to_feed": "true", "access_token": tok}, **_lp("location_id"))
     try:
         cid = _graph("POST", f"/{ig}/media", dict(params, cover_url=cover_url) if cover_url else params, base=base)["id"]
     except Exception as e:
@@ -6027,8 +6103,18 @@ def post_facebook_reel(video_url, caption, info=None, cover_bytes=None):
         req = urllib.request.Request(s["upload_url"], data=b"", method="POST",
                                      headers={"Authorization": "OAuth " + tok, "file_url": video_url})
         urllib.request.urlopen(req, timeout=120).read()
-        _graph("POST", f"/{page}/video_reels", {"upload_phase": "finish", "video_id": s["video_id"],
-                                                 "video_state": "PUBLISHED", "description": caption, "access_token": tok})
+        fin = {"upload_phase": "finish", "video_id": s["video_id"], "video_state": "PUBLISHED", "description": caption, "access_token": tok}
+        if _lp("place"):
+            try:
+                _graph("POST", f"/{page}/video_reels", dict(fin, **_lp("place")))
+                _loc_note()
+            except RuntimeError as e:
+                if not any(x in str(e).lower() for x in ("location", "place", "invalid parameter")):
+                    raise
+                _graph("POST", f"/{page}/video_reels", fin)
+                _loc_note("Not tagged: " + str(e))
+        else:
+            _graph("POST", f"/{page}/video_reels", fin)
         if cover_bytes:
             _fb_set_cover(s["video_id"], tok, cover_bytes)
         add_story("fb", video_url, video=True)
@@ -8518,6 +8604,51 @@ def wa_tick(flask_app, now=None):
             break
     except Exception:
         pass
+
+
+@bp.route("/admin/share/location", methods=["GET", "POST"])
+@admin_required
+def admin_location():
+    q, found, err = (request.values.get("q") or "").strip(), [], ""
+    if request.method == "POST":
+        f = request.form
+        a = f.get("a", "")
+        if a == "off":
+            set_setting("loc_on", "0")
+            flash("Location tag is off.")
+        elif a in ("pick", "manual"):
+            i = re.sub(r"\D", "", f.get("id", "") or "")
+            if len(i) < 5:
+                flash("That is not a Facebook place ID (it is a long number).")
+                return redirect(url_for("web.admin_location"))
+            set_setting("loc_id", i)
+            set_setting("loc_name", (f.get("name", "") or "").strip()[:80] or "Bauchi")
+            set_setting("loc_on", "1")
+            set_setting("auto_err_loc", "")
+            flash("Saved. New posts on Facebook and Instagram will be tagged " + setting("loc_name") + ".")
+        return redirect(url_for("web.admin_location"))
+    if q:
+        try:
+            found = loc_search(q)
+            if not found:
+                err = "Facebook found no place with that name."
+        except RuntimeError as e:
+            err = str(e)
+    return admin_page("Location tag", """<p><a href="{{ url_for('web.admin_share') }}">‹ Back</a></p><h2>📍 Location tag</h2>
+<div class="card" style="padding:14px;margin-bottom:12px">
+<p class="small" style="margin:0 0 6px">{% if on %}Now tagging: <b>{{ lname }}</b> (ID {{ lid }}){% else %}Not tagging any place.{% endif %}</p>
+<form method="get"><label class="l">Find a place on Facebook</label><input name="q" value="{{ q or 'Bauchi' }}"><p><button class="btn gold sm">🔎 Find</button></p></form>
+{% if err %}<p class="small" style="color:#c0392b">{{ err }}</p>{% endif %}
+{% for i, lab in found %}<form method="post" style="margin:6px 0"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="a" value="pick"><input type="hidden" name="id" value="{{ i }}"><input type="hidden" name="name" value="{{ lab.split(' · ')[0] }}">
+<button class="btn alt sm" style="width:100%;text-align:left">📍 {{ lab }}</button></form>{% endfor %}</div>
+<div class="card" style="padding:14px;margin-bottom:12px"><b>Paste the ID yourself</b>
+<p class="small mut" style="margin:6px 0">If Facebook will not search, open the Facebook page of the place (for example Bauchi) and copy its number ID, then paste it here.</p>
+<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="a" value="manual">
+<label class="l">Place name</label><input name="name" value="{{ lname or 'Bauchi' }}"><label class="l">Facebook place ID</label><input name="id" value="{{ lid }}" inputmode="numeric">
+<p><button class="btn gold sm">Save</button></p></form>
+{% if on %}<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn alt sm" name="a" value="off">Turn the location tag off</button></form>{% endif %}</div>
+<p class="mut small">If Instagram or Facebook refuses the place, the post still goes out without it and the Share page shows why. Stories are not tagged.</p>""",
+                      q=q, found=found, err=err, on=bool(loc_id()), lname=setting("loc_name", ""), lid=setting("loc_id", ""))
 
 
 @bp.get("/admin/whatsapp")
